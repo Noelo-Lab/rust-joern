@@ -48,3 +48,20 @@ fn joern_drops_while_and_switch_with_declaration_conditions() {
     assert!(codes.iter().any(|c| c == "value = next()"));
     assert!(codes.iter().any(|c| c == "use(value)"));
 }
+
+#[test]
+fn a_dropped_loop_still_belongs_to_its_try_block() {
+    // Joern keeps the statement and body in the AST, so the handler stays.
+    let options = Options {
+        language: Some("cpp".into()),
+        strict: true,
+        joern_cpp_control_flow: true,
+        ..Options::default()
+    };
+    let source = "int next(); void use(int);
+        int f() { try { while (int q = next()) use(q); } catch (...) { return 1; } return 15; }";
+    let result = analyze(source, "conditions.cpp", &options).unwrap();
+    let f = result.functions.iter().find(|f| f.name == "f").unwrap();
+    assert!(f.cpg.nodes.iter().any(|n| n.code == "use(q)"));
+    assert_eq!(f.cfg.nodes.len(), 2);
+}

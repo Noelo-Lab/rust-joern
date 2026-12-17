@@ -99,7 +99,7 @@ struct Builder<'a> {
     scopes: Vec<HashMap<String, (NodeId, String)>>,
     /// Names declared in enclosing `for` initializers. c2cpg pops their scope
     /// before the condition, but CDT still resolves them there, so they are
-    /// never function references.
+    /// never function references or implicit member accesses.
     for_initializer_names: Vec<Vec<String>>,
     functions: &'a HashSet<String>,
     methods: &'a HashMap<String, Vec<&'a Function>>,
@@ -346,6 +346,11 @@ impl Builder<'_> {
             self.edge(parent, child, "ARGUMENT", Some(argument.to_string()));
         }
     }
+    fn is_for_initializer_name(&self, name: &str) -> bool {
+        self.for_initializer_names
+            .iter()
+            .any(|names| names.iter().any(|n| n == name))
+    }
     fn binding(&self, name: &str) -> Option<&(NodeId, String)> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
@@ -373,10 +378,7 @@ impl Builder<'_> {
         let known_function = may_reference_function
             && binding.is_none()
             && !self.inherited_bindings.contains_key(name)
-            && !self
-                .for_initializer_names
-                .iter()
-                .any(|names| names.iter().any(|n| n == name))
+            && !self.is_for_initializer_name(name)
             && self.functions.contains(name);
         let expected_signature = (known_function && self.cpp)
             .then(|| {
@@ -420,6 +422,7 @@ impl Builder<'_> {
         } else if let Some(type_name) = self.inherited_bindings.get(name) {
             self.graph.nodes[id as usize].type_name = Some(type_name.clone());
         } else if self.implicit_fields.contains_key(name)
+            && !self.is_for_initializer_name(name)
             && let Some(owner) = self.this_owner()
         {
             // CDT's non-cv-qualified member owner loses namespace/class
@@ -697,6 +700,7 @@ impl Builder<'_> {
                     && self.binding(name).is_none()
                     && !self.inherited_bindings.contains_key(name)
                     && self.implicit_fields.contains_key(name)
+                    && !self.is_for_initializer_name(name)
                     && self.implicit_field_scope_matches() =>
             {
                 let id = self.node(
@@ -1847,11 +1851,19 @@ impl Builder<'_> {
                 flow
             }
             // c2cpg 4.0.150 converts a while or switch whose condition is a
-            // declaration to no CFG at all, body included.
-            StmtKind::While { condition, .. } | StmtKind::Switch { condition, .. }
+            // declaration to no CFG at all, body included. The condition has
+            // no nodes, but the statement and its body keep theirs.
+            StmtKind::While { condition, body } | StmtKind::Switch { condition, body }
                 if self.joern_cpp_control_flow
                     && matches!(condition.kind, ExprKind::Statement(_)) =>
             {
+                let name = if matches!(statement.kind, StmtKind::While { .. }) {
+                    "WHILE"
+                } else {
+                    "SWITCH"
+                };
+                let id = self.control(statement, parent, name);
+                self.statement_parts(body, id);
                 Fragment::default()
             }
             StmtKind::While { condition, body } => {
