@@ -86,3 +86,49 @@ template<> double C::to<double>(uint64_t n) const { return tick(n); }",
         assert!(names.contains(&expected), "{expected:?} in {names:?}");
     }
 }
+
+#[test]
+fn forward_declaration_gives_one_scoped_parameter_type() {
+    // Joern pairs the member declaration with its definition because both
+    // signatures name demo.Widget.
+    let analysis = parse(
+        "int tick(int);
+namespace demo { class Widget;
+class Rule { public: int apply(Widget *w); };
+class Widget { int x; };
+int Rule::apply(Widget *w) { if (w) tick(1); return 1; } }",
+    );
+    let applies: Vec<_> = analysis
+        .functions
+        .iter()
+        .filter(|f| f.name == "apply")
+        .map(|f| (f.start_line, f.fullname.as_str()))
+        .collect();
+    assert_eq!(applies, [(5, "demo.Rule.apply:int(demo.Widget*)")]);
+}
+
+#[test]
+fn out_of_line_parameters_resolve_in_the_owner() {
+    // One method each, as in Joern: the declaration and definition agree.
+    let analysis = parse(
+        "class Outer { public: struct In { int v; }; int f(In *i, int n); In *g(In *i); };
+namespace ns { struct Q { int q; }; int h(Q *q); }
+int Outer::f(In *i, int n) { if (i) return n; return 2; }
+Outer::In *Outer::g(In *i) { if (i) return i; return 0; }
+int ns::h(Q *q) { if (q) return 1; return 2; }",
+    );
+    let mut names: Vec<_> = analysis
+        .functions
+        .iter()
+        .map(|f| (f.start_line, f.fullname.as_str()))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            (3, "Outer.f:int(Outer.In*,int)"),
+            (4, "Outer.g:Outer.In*(Outer.In*)"),
+            (5, "ns.h:int(ns.Q*)"),
+        ]
+    );
+}

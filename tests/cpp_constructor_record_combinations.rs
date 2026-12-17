@@ -135,3 +135,81 @@ fn an_unrecognized_braced_initializer_fails_closed() {
         "{error}"
     );
 }
+
+#[test]
+fn explicit_specializations_keep_their_injected_class_name() {
+    let names: Vec<_> = functions(
+        "template <class T> struct V { V(const V &o) { } V(int) { } };
+         template <> struct V<int> { V(const V &o) { } V(V &&o) { } V *me() { return this; } };
+         template <class T> struct V<T *> { V(const V &o) { } V(V &&o) { } };
+         template <class T> struct W { W(const W &o) { } };",
+    )
+    .into_iter()
+    .map(|(_, fullname, _)| fullname)
+    .collect();
+    assert_eq!(
+        names,
+        [
+            "V.V:ANY(ANY)",
+            "V.V:ANY(int)",
+            "V.V:ANY(V<int> &)",
+            "V.V:ANY(V<int> &&)",
+            "V.me:V<int>*()",
+            "V.V:ANY(ANY)",
+            "V.V:ANY(ANY)",
+            "W.W:ANY(ANY)",
+        ]
+    );
+}
+
+#[test]
+fn qualified_class_specializations_are_records() {
+    let source =
+        "namespace std { template <class T> struct hash; } struct K { int v; }; int tick();
+         template <> struct std::hash<K> { int go(const K &k) const { return tick(); } };";
+    assert!(functions(source).iter().any(|(_, fullname, calls)| {
+        fullname == "std.hash.go:int(K &)" && calls == &["tick".to_string()]
+    }));
+}
+
+#[test]
+fn an_alias_may_name_an_outer_type_of_the_same_name() {
+    // The inner `A` is `V<int>`. Expanding it must not recurse forever.
+    let names = functions(
+        "template <class T> struct V { T t; }; typedef int A;
+         namespace n { typedef V<A> A; int f(A a) { return 1; } }",
+    );
+    assert_eq!(names.len(), 1);
+    // Joern prints `n.f:int(V<int>)`; the outer alias is not resolved.
+    assert_eq!(names[0].1, "n.f:int(V<A>)");
+}
+
+#[test]
+fn declarations_and_definitions_share_one_binding() {
+    // Each spelling is the one original Joern 4.0.150 exports.
+    for (source, expected) in [
+        (
+            "namespace p { class It; template <class T> class R { };
+             class N { R<It> kids() const; void take(It *i); };
+             class It { int z; }; R<It> N::kids() const { return R<It>(); } void N::take(It *i) { } }",
+            vec!["p.N.kids:p.R<p.It>()", "p.N.take:void(p.It*)"],
+        ),
+        (
+            "struct S { struct I { int z; }; struct J; void f(I *i); I *g(I i); void k(J *j); };
+             void S::f(I *i) { } S::I *S::g(I i) { return 0; } void S::k(J *j) { }",
+            vec!["S.f:void(S.I*)", "S.g:S.I*(S.I)", "S.k:void(S.J*)"],
+        ),
+        (
+            "struct Z; namespace p { void f(Z *z); struct Z; void f(Z *z) { } }",
+            vec!["p.f:void(p.Z*)", "p.f:void(Z*)"],
+        ),
+        (
+            "struct S { struct I { int z; }; auto i() const -> int; auto k() -> I *; };
+             auto S::i() const -> int { return 1; } auto S::k() -> I * { return 0; }",
+            vec!["S.i:int()", "S.k:S.I*()"],
+        ),
+    ] {
+        let names: Vec<_> = functions(source).into_iter().map(|f| f.1).collect();
+        assert_eq!(names, expected, "{source}");
+    }
+}
