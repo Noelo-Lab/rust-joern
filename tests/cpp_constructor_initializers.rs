@@ -16,7 +16,14 @@ fn initialization_follows_declarations_and_preserves_rhs_and_body_calls() {
     let source = "int first(); int second(); void body(); struct A {
         int x; int y; A() : y(second()), x(first()) { body(); }
     };";
-    assert!(analyze(source, "order.cpp", &options(false)).is_err());
+    // Without the profile, Joern's body-only CFG has no initialization nodes.
+    let joern = analyze(source, "order.cpp", &options(false)).unwrap();
+    assert!(joern.functions.iter().all(|f| {
+        f.cpg
+            .nodes
+            .iter()
+            .all(|n| n.name.as_deref() != Some("<operator>.fieldInitialization"))
+    }));
     let result = analyze(source, "order.cpp", &options(true)).unwrap();
     let method = result.functions.iter().find(|f| f.name == "A").unwrap();
     let calls: Vec<_> = method
@@ -66,6 +73,38 @@ fn initialization_follows_declarations_and_preserves_rhs_and_body_calls() {
         .map(|e| e.target)
         .collect();
     assert!(!first_init_successors.contains(&id("first")));
+}
+
+#[test]
+fn default_profile_matches_joern_and_starts_at_the_body() {
+    // Joern 4.0.150 has no CFG node for a member initializer. Strict parsing
+    // keeps the constructor and its body instead of rejecting the input.
+    for source in [
+        "int g(int); int h(); struct A { int x; int y; A(): x(g(1)) { h(); } };",
+        "int g(int); int h(); struct B { B(int); }; struct A : B { int& x; A(int& v): B(g(v)), x(v) { h(); } };",
+        "int g(int); int h(); struct A { int x; A(); }; A::A(): x(g(2)) { h(); }",
+    ] {
+        let analysis = analyze(source, "default.cpp", &options(false))
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+        let constructor = analysis
+            .functions
+            .iter()
+            .find(|function| function.name == "A" && function.start_line == function.end_line)
+            .unwrap_or_else(|| panic!("{source}: no constructor"));
+        let calls: Vec<_> = constructor
+            .cpg
+            .nodes
+            .iter()
+            .filter(|node| node.kind == "CALL")
+            .filter_map(|node| node.name.as_deref())
+            .collect();
+        assert!(calls.contains(&"h"), "{source}: {calls:?}");
+        assert!(!calls.contains(&"g"), "{source}: {calls:?}");
+        assert!(
+            !calls.contains(&"<operator>.fieldInitialization"),
+            "{source}: {calls:?}"
+        );
+    }
 }
 
 #[test]
@@ -160,9 +199,6 @@ fn literal_and_pointer_conversions_require_proven_compatibility() {
         "struct A { int x; A(): x(\"abc\") {} };",
         "struct A { int x; A(int* p): x(p) {} };",
         "struct A { int* x; A(const int* p): x(p) {} };",
-        // A valid pointer copy is also rejected until pointee qualifiers are
-        // preserved well enough to distinguish it from the case above.
-        "struct A { int* x; A(int* p): x(p) {} };",
     ] {
         assert!(
             analyze(source, "invalid.cpp", &options(true)).is_err(),
@@ -177,6 +213,77 @@ fn literal_and_pointer_conversions_require_proven_compatibility() {
     ] {
         assert!(
             analyze(source, "valid.cpp", &options(true)).is_ok(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn matching_plain_pointer_parameters_initialize_in_member_order() {
+    let analysis = analyze(
+        "struct Payload { int value; };
+         class Owner {
+             bool ready;
+             const Payload* payload;
+         public:
+             Owner(const Payload* payload): payload(payload), ready(true) {}
+         };",
+        "pointer-copy.cpp",
+        &options(true),
+    )
+    .unwrap();
+    let method = analysis
+        .functions
+        .iter()
+        .find(|function| function.name == "Owner")
+        .unwrap();
+    let initializers: Vec<_> = method
+        .cpg
+        .nodes
+        .iter()
+        .filter(|node| node.name.as_deref() == Some("<operator>.fieldInitialization"))
+        .collect();
+    assert_eq!(
+        initializers
+            .iter()
+            .map(|node| node.code.as_str())
+            .collect::<Vec<_>>(),
+        ["ready(true)", "payload(payload)"]
+    );
+    let rhs = method
+        .cpg
+        .edges
+        .iter()
+        .find(|edge| {
+            edge.kind == "ARGUMENT"
+                && edge.source == initializers[1].id
+                && edge.label.as_deref() == Some("2")
+        })
+        .unwrap()
+        .target;
+    assert_eq!(method.cpg.nodes[rhs as usize].kind, "IDENTIFIER");
+    assert!(method.cpg.edges.iter().any(|edge| {
+        edge.kind == "REF"
+            && edge.source == rhs
+            && method.cpg.nodes[edge.target as usize].kind == "METHOD_PARAMETER_IN"
+    }));
+}
+
+#[test]
+fn pointer_copies_reject_unproved_types_and_declarators() {
+    for source in [
+        "struct A { int* x; A(volatile int* p): x(p) {} };",
+        "struct A { int* x; A(int* volatile p): x(p) {} };",
+        "struct A { int* x; A(int p[2]): x(p) {} };",
+        "struct A { int** x; A(int** p): x(p) {} };",
+        "struct A { int* x; A(int* p = nullptr): x(p) {} };",
+        "struct A { int* x; A(int* p); }; A::A(int* p): x(p) {}",
+        "struct A { using T = int; T* x; A(T* p): x(p) {} };",
+        "struct A { int* x; int* y; A(int* p): x(p), y(x) {} };",
+        "struct A { Unknown* x; A(Unknown* p): x(p) {} };",
+    ] {
+        assert!(
+            analyze(source, "unproved.cpp", &options(true)).is_err(),
             "{source}"
         );
     }
