@@ -6030,6 +6030,12 @@ impl Parser<'_> {
             if after < end && matches!(self.text(after), "<<" | ">>") {
                 return false;
             }
+            if self.text(after) == "{"
+                && after < end
+                && self.braced_type_spelling(&self.raw(start, after))
+            {
+                return false;
+            }
             if after > start + 1
                 && matches!(
                     self.text(after),
@@ -9440,6 +9446,12 @@ impl Parser<'_> {
         None
     }
 
+    fn braced_type_spelling(&self, name: &str) -> bool {
+        self.explicit_types.contains(name)
+            && !self.variable_types.contains_key(name)
+            && (!self.supplied_type_names.contains(name) || !self.variables.contains(name))
+    }
+
     fn cpp_expression_name(
         &self,
         start: usize,
@@ -9528,7 +9540,7 @@ impl Parser<'_> {
 
     fn braced_type_name(&self, name: &str, start: usize) -> bool {
         if self.explicit_types.contains(name) {
-            return !self.supplied_type_names.contains(name) || !self.variables.contains(name);
+            return self.braced_type_spelling(name);
         }
         if self.supplied_type_names.is_empty() || !name.contains("::") {
             return false;
