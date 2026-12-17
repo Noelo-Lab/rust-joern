@@ -1623,8 +1623,9 @@ impl Parser<'_> {
         // even if the declarator scan starts after it.
         let declaration_start = start;
         // Defaults in a template head are outside the declarator. In
-        // particular, their '=' does not start an object initializer.
-        let start = self.after_template_heads(start, end)?;
+        // particular, their '=' does not start an object initializer. A head
+        // with a bare '<' comparison keeps the ordinary recovery.
+        let start = self.after_template_heads(start, end).unwrap_or(start);
         if matches!(self.text(start), "static_assert" | "_Static_assert")
             || (self.cpp && self.text(start) == "using")
         {
@@ -5039,7 +5040,9 @@ impl Parser<'_> {
     /// `ASTStringUtil.getSignatureString` of an elaborated type specifier
     /// such as `const struct S`, which is Joern's return type for a definition.
     fn elaborated_return_display(&self, start: usize, end: usize) -> Option<String> {
-        let start = if self.text(start) == "template" && self.text(start + 1) == "<" {
+        let start = if self.cpp {
+            self.after_template_heads(start, end).unwrap_or(start)
+        } else if self.text(start) == "template" && self.text(start + 1) == "<" {
             self.angle_close(start + 1, end)? + 1
         } else {
             start
