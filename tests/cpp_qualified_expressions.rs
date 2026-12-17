@@ -679,3 +679,141 @@ fn unknown_template_declaration_is_a_comparison_only_under_cdt_failures() {
         assert_eq!(count("CALL", "<operator>.assignment"), 1);
     }
 }
+
+#[test]
+fn template_qualified_type_names_preserve_declarations_and_for_flow() {
+    let analysis = parse(
+        "namespace demo {
+            template<class T> struct Outer {
+                template<class U> struct Inner { using Iterator = U*; };
+            };
+         }
+         template<class T> struct Vec { using Iterator = T*; };
+         struct State { int* begin(); int* end(); };
+         void body(int);
+         int done();
+         int f(State* state) {
+             Vec<int>::Iterator last = state->end();
+             for (::demo::Outer<int>::Inner<int>::Iterator i = state->begin(); i != last; ++i) {
+                 body(*i);
+             }
+             return done();
+         }",
+    );
+    let f = function(&analysis);
+    for name in ["last", "i"] {
+        assert!(
+            f.cpg
+                .nodes
+                .iter()
+                .any(|node| { node.kind == "LOCAL" && node.name.as_deref() == Some(name) }),
+            "missing declaration of {name}"
+        );
+    }
+    let condition = call(f, "<operator>.notEquals");
+    let body = call(f, "body");
+    let increment = call(f, "<operator>.preIncrement");
+    assert!(path(f, call(f, "end"), call(f, "begin")));
+    assert!(path(f, call(f, "begin"), condition));
+    assert!(path(f, condition, body));
+    assert!(path(f, body, increment));
+    assert!(path(f, increment, condition));
+    assert!(path(f, condition, call(f, "done")));
+}
+
+#[test]
+fn parenthesized_template_qualified_callee_stays_an_expression() {
+    let analysis = parse(
+        "template<class T> struct Box { static int value(); };
+         int f() { return (Box<int>::value)(); }",
+    );
+    let f = function(&analysis);
+    let invoked = call(f, "<operator>()");
+    let ret = f
+        .cpg
+        .nodes
+        .iter()
+        .find(|node| node.kind == "RETURN")
+        .unwrap();
+    assert!(path(f, invoked, ret.id));
+}
+
+#[test]
+fn qualified_flag_statements_keep_their_short_circuit() {
+    for statement in [
+        "::flag && use(a);",
+        "::ns::k && ::ns::f(a);",
+        "ns::k && (a = use(a));",
+        "Trait<int>::value && use(a);",
+        "Trait<int>::value && flag && use(a);",
+    ] {
+        let analysis = parse(&format!(
+            "int flag; int use(int); namespace ns {{ int k; int f(int); }}
+             template<class T> struct Trait {{ static const bool value = true; }};
+             int f(int a) {{ {statement} return a; }}"
+        ));
+        let f = function(&analysis);
+        assert!(
+            f.cpg
+                .nodes
+                .iter()
+                .any(|node| node.name.as_deref() == Some("<operator>.logicalAnd"))
+                && f.cpg.nodes.iter().all(|node| node.kind != "LOCAL"),
+            "{statement}"
+        );
+    }
+    let analysis = parse(
+        "template<class T> struct Trait { using type = T; }; struct K { int v; };
+         int f(int a) {
+             Trait<int>::type* p; ::K* q; Trait<int>::type&& r = 3; ::K& s = *q;
+             p = &a; return *p + r + s.v;
+         }",
+    );
+    let f = function(&analysis);
+    for name in ["p", "q", "r", "s"] {
+        assert!(
+            f.cpg
+                .nodes
+                .iter()
+                .any(|node| node.kind == "LOCAL" && node.name.as_deref() == Some(name)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn template_keyword_calls_in_declarations_keep_their_arguments() {
+    let analysis = parse(
+        "template<class C> int f(int a) {
+             auto c = C::template page<1, 3>();
+             int d = C::template page<int, 3>(a), e = 2;
+             return c + d + e;
+         }",
+    );
+    let f = function(&analysis);
+    let locals: Vec<_> = f
+        .cpg
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "LOCAL")
+        .filter_map(|node| node.name.as_deref())
+        .collect();
+    assert_eq!(locals, ["c", "d", "e"]);
+    assert!(
+        f.cpg
+            .nodes
+            .iter()
+            .all(|node| node.name.as_deref() != Some("<operator>.lessThan"))
+    );
+}
+
+#[test]
+fn parenthesized_greater_than_in_type_arguments_keeps_the_declaration() {
+    let analysis = parse(
+        "template<class T> struct Outer { template<bool B> struct In { using type = T; }; };
+         int use(int);
+         int f(int a) { Outer<int>::In<(3 > 2)>::type x = use(a); return x; }",
+    );
+    let f = function(&analysis);
+    assert!(path(f, call(f, "use"), call(f, "<operator>.assignment")));
+}
