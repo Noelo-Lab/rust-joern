@@ -8,7 +8,7 @@ belong in regression fixtures, not here.
 
 ## C++23 consteval if retains the runtime arm
 
-**Introduced:** 2026-11-14.
+**Introduced:** 2026-11-14, [PR #33](https://github.com/Noelo-Lab/rust-joern/pull/33).
 
 Joern 4.0.150 drops both arms in the checked `if consteval` control.
 Rust Joern keeps the compound statement selected outside constant evaluation.
