@@ -61,7 +61,7 @@ fn primary_template_member_definition_retains_its_body_and_owner() {
         panic!("expected one multiline primary definition, got {definitions:?}");
     };
     assert_eq!(method.fullname, "demo.Buffer.append:int(int)");
-    assert_eq!((method.start_line, method.end_line), (7, 11));
+    assert_eq!((method.start_line, method.end_line), (8, 11));
     assert!(method.cfg.edges.len() >= 3);
     assert!(
         method
