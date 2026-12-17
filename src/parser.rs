@@ -9233,7 +9233,11 @@ impl Parser<'_> {
                     let before = self.pos;
                     let old_field_designator = self.tokens[self.pos].kind == TokenKind::Identifier
                         && self.text(self.pos + 1) == ":";
-                    if self.at(".") || self.at("[") || old_field_designator {
+                    // A lambda can start an element; its capture list is no designator.
+                    if self.at(".")
+                        || (self.at("[") && self.lambda_end(self.pos, self.limit).is_none())
+                        || old_field_designator
+                    {
                         let mut designators = Vec::new();
                         if old_field_designator {
                             let field = self.pos;

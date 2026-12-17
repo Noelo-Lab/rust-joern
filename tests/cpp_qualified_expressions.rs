@@ -547,3 +547,29 @@ fn single_angle_before_a_shift_remains_a_comparison() {
     let compared = call(f, "<operator>.lessThan");
     assert!(path(f, shifted, compared));
 }
+
+#[test]
+fn immediately_invoked_lambdas_are_braced_list_elements() {
+    let strict = |source: &str| {
+        analyze(
+            source,
+            "lambda.cpp",
+            &Options {
+                language: Some("cpp".into()),
+                strict: true,
+                preprocessed: true,
+                ..Options::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+    };
+    let analysis = strict("int f(int i) { int a[] = {[&] { return i; }(), 2}; return a[0]; }");
+    assert!(
+        function(&analysis)
+            .cpg
+            .nodes
+            .iter()
+            .any(|node| node.kind == "CALL" && node.code == "[&] { return i; }()")
+    );
+    strict("int f(int i) { return {[&] { return i; }()}; }");
+}
