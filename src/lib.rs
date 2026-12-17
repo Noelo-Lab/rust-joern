@@ -246,6 +246,7 @@ fn build_source(source: &str, filename: &str, options: &Options) -> Result<Built
             lambda: false,
             is_static: false,
             is_virtual: false,
+            defaulted: false,
             inherited_bindings: Vec::new(),
             inherited_closures: Vec::new(),
             parameters: Vec::new(),
@@ -296,13 +297,13 @@ fn build_source(source: &str, filename: &str, options: &Options) -> Result<Built
         prototype_methods: unit
             .functions
             .iter()
-            .filter(|f| matches!(f.body.kind, syntax::StmtKind::Empty))
+            .filter(|f| f.is_declaration())
             .map(|f| f.full_name.clone())
             .collect(),
         defined_methods: unit
             .functions
             .iter()
-            .filter(|f| !matches!(f.body.kind, syntax::StmtKind::Empty))
+            .filter(|f| !f.is_declaration())
             .map(|f| f.full_name.clone())
             .collect(),
     })

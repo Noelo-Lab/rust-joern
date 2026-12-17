@@ -27,6 +27,8 @@ pub struct Function {
     pub is_static: bool,
     /// Explicit virtual declaration evidence; no inferred hierarchy resolution.
     pub is_virtual: bool,
+    /// CDT parses `= default` and `= delete` as definitions without a body.
+    pub defaulted: bool,
     /// Lambda bodies are converted in the enclosing lexical scope, after the
     /// lambda parameter scope has already been popped by c2cpg 4.0.150.
     pub inherited_bindings: Vec<(String, String)>,
@@ -35,6 +37,14 @@ pub struct Function {
     pub constructor_initializers: Vec<MemberInitialization>,
     pub body: Stmt,
     pub span: Span,
+}
+
+impl Function {
+    /// Joern exports a declaration after every definition, and only when the
+    /// same method has no definition.
+    pub fn is_declaration(&self) -> bool {
+        !self.defaulted && matches!(self.body.kind, StmtKind::Empty)
+    }
 }
 
 /// A proved scalar member's explicit initialization, in declaration order.
