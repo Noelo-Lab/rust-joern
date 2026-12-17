@@ -301,3 +301,37 @@ fn direct_initializer_expression_is_not_a_local_prototype() {
     let analysis = parse("struct M; struct S; void f() { S s(M* p); }");
     assert!(analysis.functions.iter().any(|f| f.fullname == "s:S(M*)"));
 }
+
+#[test]
+fn parameter_declarations_with_operators_stay_local_prototypes() {
+    for (prototype, name) in [
+        ("int g(int x = 1 + 2);", "g"),
+        ("S s(T&& x);", "s"),
+        ("void h(const S&& x);", "h"),
+        ("void reg(Status (*cb)(int));", "reg"),
+        ("void arr(Status (&a)[3]);", "arr"),
+        ("S s(n, long long);", "s"),
+        ("S s(n, const T &);", "s"),
+    ] {
+        let analysis = parse(&format!(
+            "struct S; struct T; void f(int n) {{ {prototype} }}"
+        ));
+        assert!(
+            analysis.functions.iter().any(|f| f.name == name),
+            "{prototype}"
+        );
+    }
+}
+
+#[test]
+fn reference_declarators_take_direct_initializers() {
+    // A false local prototype would also turn the later use into a METHOD_REF.
+    let analysis = parse(
+        "struct R { int get() const; }; const R &find(int); int use(int);
+         int f(int n) { const R &r( find(n) ); int v = r.get(); return use(v); }",
+    );
+    assert!(analysis.functions.iter().all(|f| f.name != "r"));
+    let f = method(&analysis, "f");
+    assert!(f.cpg.nodes.iter().all(|n| n.kind != "METHOD_REF"));
+    call(f, "find");
+}

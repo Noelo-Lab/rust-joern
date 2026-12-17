@@ -4480,8 +4480,12 @@ impl Parser<'_> {
         None
     }
 
-    /// `name(args)` at `a..b` whose argument list cannot be a parameter list.
-    fn cpp_direct_initializer(&self, a: usize, b: usize) -> bool {
+    /// `name(args)` at `a..b`, after any pointer or reference operators,
+    /// whose argument list cannot be a parameter list.
+    fn cpp_direct_initializer(&self, mut a: usize, b: usize) -> bool {
+        while matches!(self.text(a), "*" | "&" | "&&") || qualifier(self.text(a)) {
+            a += 1;
+        }
         self.tokens
             .get(a)
             .is_some_and(|t| t.kind == TokenKind::Identifier)
@@ -4492,49 +4496,95 @@ impl Parser<'_> {
     }
 
     /// Whether a C++ declarator's parenthesized list holds an expression
-    /// that no parameter declaration can spell.
+    /// that no parameter declaration can spell. One argument that is only a
+    /// type, such as `long long` or `T&`, makes the whole list parameters.
     fn cpp_initializer_arguments(&self, start: usize, end: usize) -> bool {
-        self.cpp
-            && self
-                .split_ranges(start, end, ",")
-                .into_iter()
-                .any(|(a, b)| a < b && self.cpp_expression_argument(a, b))
+        if !self.cpp {
+            return false;
+        }
+        let arguments = self.split_ranges(start, end, ",");
+        !arguments.iter().any(|&(a, b)| {
+            a < b
+                && (matches!(self.text(b - 1), "*" | "&" | "&&")
+                    || (a..b).all(|i| self.type_word(self.text(i)) || qualifier(self.text(i))))
+        }) && arguments
+            .iter()
+            .any(|&(a, b)| a < b && self.cpp_expression_argument(a, b))
     }
 
     /// A literal, an expression-only leading token, a known non-type name,
     /// a call of a non-type, or a top-level operator.
     fn cpp_expression_argument(&self, a: usize, b: usize) -> bool {
-        const OPERATORS: [&str; 15] = [
-            "?", "==", "!=", "<=", ">=", "||", "&&", "->", ".", "+", "-", "/", "%", "|", "^",
+        const OPERATORS: [&str; 14] = [
+            "?", "==", "!=", "<=", ">=", "||", "->", ".", "+", "-", "/", "%", "|", "^",
         ];
         let first = self.text(a);
         if self.tokens[a].kind == TokenKind::Literal
-            || matches!(first, "!" | "~" | "-" | "+" | "(" | "this" | "nullptr")
+            || matches!(
+                first,
+                "!" | "~" | "-" | "+" | "*" | "&" | "(" | "this" | "nullptr" | "true" | "false"
+            )
+            || (first == "new" && self.text(a + 1) != "(")
+            || self.lambda_end(a, b).is_some()
+        {
+            return true;
+        }
+        // A subscripted variable hides a type of the same name.
+        if self.tokens[a].kind == TokenKind::Identifier
+            && self.variables.contains(first)
+            && self.text(a + 1) == "["
         {
             return true;
         }
         if self.tokens[a].kind == TokenKind::Identifier
+            && first != "new"
             && !self.type_word(first)
             && !qualifier(first)
             && !self.explicit_types.contains(first)
             && !self.types.contains(first)
             && (self.variables.contains(first)
+                || self.function_fields.iter().any(|(name, _)| name == first)
                 || self.object_bindings.contains(first)
                 || self.function_returns.contains_key(first)
-                // `f()` calls a function unless `f` names a type.
-                || (self.text(a + 1) == "(" && self.resolve_class_name(first).is_none()))
+                // `f()` calls a function unless `f` names a type. The group
+                // of `T (*f)(int)` or `T (&a)[3]` is a declarator instead.
+                || (self.text(a + 1) == "("
+                    && self.resolve_class_name(first).is_none()
+                    && !(matches!(self.text(a + 2), "*" | "&" | "&&")
+                        && self
+                            .matching(a + 1, b)
+                            .is_some_and(|close| matches!(self.text(close + 1), "(" | "[")))))
         {
             return true;
         }
         let mut depth = 0usize;
-        (a..b).any(|i| {
+        for i in a..b {
             match self.text(i) {
                 "(" | "[" | "{" | "<" => depth += 1,
                 ")" | "]" | "}" | ">" => depth = depth.saturating_sub(1),
-                _ => {}
+                ">>" => depth = depth.saturating_sub(2),
+                _ if depth > 0 => {}
+                // The operators of a default argument follow a declaration.
+                "=" => return false,
+                // `T&& x` declares a reference.
+                "&&" => {
+                    if i + 1 < b
+                        && (self.tokens[i + 1].kind == TokenKind::Literal
+                            || self.text(i + 1) == "!"
+                            || self.variables.contains(self.text(i + 1)))
+                    {
+                        return true;
+                    }
+                }
+                operator => {
+                    let operator = alternative_operator(operator);
+                    if operator == "&&" || OPERATORS.contains(&operator) {
+                        return true;
+                    }
+                }
             }
-            depth == 0 && OPERATORS.contains(&alternative_operator(self.text(i)))
-        })
+        }
+        false
     }
 
     fn specifier_end(&self, start: usize, end: usize) -> usize {
@@ -5113,8 +5163,7 @@ impl Parser<'_> {
                         let close = self.matching(i, b).unwrap_or(b.saturating_sub(1));
                         // C++ direct initialization; a pointer declarator's suffix is a type.
                         if self.cpp
-                            && a == name_index
-                            && (self.function_header(a, b).is_none()
+                            && ((a == name_index && self.function_header(a, b).is_none())
                                 || self.cpp_direct_initializer(a, b))
                         {
                             initializer_start = Some(i + 1);
