@@ -30,6 +30,22 @@ handling.
 **Reference behavior:** no option changes the argument order of the retained
 placement-new expression. DecBench's backend pin remains unchanged.
 
+## MSVC inline pragmas
+
+**Recorded:** 2026-11-11, [PR #27](https://github.com/Noelo-Lab/rust-joern/pull/27).
+
+Joern 4.0.150 exports only the final `return 5;` in the CFG of a
+Windows-target compiler control where an inline `__pragma(warning(...))`
+precedes `if (x) return 3;`. Clang retains the conditional and both returns.
+
+Rust Joern treats every balanced `__pragma(...)` as preprocessing trivia, like
+a `#pragma` line, preserving original source positions. This keeps directives
+out of the executable CPG and preserves the adjacent CFG and data flow. The
+parser models the surrounding syntax and does not evaluate compiler warning
+policy or record packing. An unterminated form produces a diagnostic.
+
+There is no option to restore Joern's dropped branch.
+
 ## Invalid explicit-destructor call diagnostics
 
 **Recorded:** 2026-10-28, follow-up to PR #3; no DecBench pin update.
@@ -301,6 +317,29 @@ request it. DecBench and its shim use the default, so `compare_decbench.py`
 reports these loops as differences, and DecBench's GED cache needs a new
 `cache_version`.
 
+## Literal `if constexpr` conditions select one CFG branch
+
+**Introduced:** 2026-11-11, [PR #26](https://github.com/Noelo-Lab/rust-joern/pull/26).
+
+**Joern:** 4.0.150 emits both successors for the literal `if constexpr` cases
+in the comparison fixture.
+
+**Rust Joern:** a boolean or recognized integer literal selects the executed
+branch. The condition and discarded statements retain their AST nodes. Every
+other condition, such as `std::is_same_v<T, U>` or `sizeof(T) == 8`, keeps both
+branches as in Joern, without a diagnostic: it needs name lookup, constant
+evaluation or template instantiation, and strict parsing must still accept the
+file.
+
+**Why:** C++17 discards the unselected substatement at compile time. See the
+[C++ draft's if statement](https://eel.is/c++draft/stmt.if).
+
+**Affects:** raw and normalized CFGs and their data-flow projections. Ordinary
+`if` statements keep their existing CFGs.
+
+**Reference behavior:** use `joern_cpp_control_flow` or
+`--joern-cpp-control-flow` to retain both branches and Joern's CFG.
+
 ## Original exporter stack overflows are not reproduced
 
 **Recorded:** 2026-10-09 CFG parity evaluation.
@@ -328,3 +367,9 @@ remain unchanged and still diagnose unsupported initializer syntax. This has
 not changed the DecBench parser pin or metrics. See
 [the profile contract](cpp-constructor-initializers.md) for the admitted subset,
 normal-completion-only scope and checkpointed corpus qualification driver.
+
+On 2026-11-11, the follow-up to [PR #5](https://github.com/Noelo-Lab/rust-joern/pull/5)
+extends that profile to a direct copy from a matching plain-pointer parameter
+in an inline constructor. The original declaration tokens supply the pointee
+type and qualifiers. The CFG places the field write in declaration order.
+Use the default option to reproduce the original initializer behavior.
