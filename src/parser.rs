@@ -4451,7 +4451,7 @@ impl Parser<'_> {
                         && !self.variable_types.contains_key(self.text(i - 1))))
                 && (self.types.contains(self.text(i - 1))
                     || self.text(i - 1) == "template"
-                    || (i >= 2 && self.text(i - 2) == "::"))
+                    || (i >= 2 && matches!(self.text(i - 2), "::" | "template")))
             {
                 i = self.angle_close(i, end).map_or(i + 1, |n| n + 1);
             } else if self.text(i) == separator {
@@ -5700,6 +5700,31 @@ impl Parser<'_> {
         {
             // No declarator is followed by member access: `T(x).f()` uses a
             // temporary or a call result.
+            return false;
+        }
+        // `Trait<T>::value && use(x);` cannot declare a reference without an
+        // initializer, and `::flag * n;` with a bound `n` is a product.
+        if let Some(i) = cpp_specifier_end
+            && self.in_function_body
+            && i > start + 1
+            && i < end
+            && self.text(i - 2) == "::"
+            && (t == "::"
+                || (self.tokens[start].kind == TokenKind::Identifier
+                    && !self.type_word(t)
+                    && !qualifier(t)
+                    && !matches!(
+                        t,
+                        "struct" | "class" | "union" | "enum" | "typename" | "using"
+                    )))
+            && matches!(self.text(i), "*" | "&" | "&&")
+            && let (name, after) = self.declarator_name(i, end)
+            && !matches!(self.text(after), "=" | "{")
+            && (self.text(i) == "&&"
+                || (i > self.specifier_end(start, end)
+                    && name.is_some_and(|name| self.variables.contains(self.text(name)))
+                    && !self.explicit_types.contains(self.text(i - 1))))
+        {
             return false;
         }
         if start < end
@@ -9320,7 +9345,6 @@ impl Parser<'_> {
                 && matches!(self.text(self.pos + 1), "}" | "," | ")" | ">" | ">>" | ";")
             {
                 self.pos += 1;
-                left.span = self.span(start, self.pos);
                 continue;
             }
             let Some((precedence, right_associative)) = binary_precedence(&op) else {

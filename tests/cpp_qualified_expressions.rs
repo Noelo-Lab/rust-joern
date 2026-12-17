@@ -737,3 +737,83 @@ fn parenthesized_template_qualified_callee_stays_an_expression() {
         .unwrap();
     assert!(path(f, invoked, ret.id));
 }
+
+#[test]
+fn qualified_flag_statements_keep_their_short_circuit() {
+    for statement in [
+        "::flag && use(a);",
+        "::ns::k && ::ns::f(a);",
+        "ns::k && (a = use(a));",
+        "Trait<int>::value && use(a);",
+        "Trait<int>::value && flag && use(a);",
+    ] {
+        let analysis = parse(&format!(
+            "int flag; int use(int); namespace ns {{ int k; int f(int); }}
+             template<class T> struct Trait {{ static const bool value = true; }};
+             int f(int a) {{ {statement} return a; }}"
+        ));
+        let f = function(&analysis);
+        assert!(
+            f.cpg
+                .nodes
+                .iter()
+                .any(|node| node.name.as_deref() == Some("<operator>.logicalAnd"))
+                && f.cpg.nodes.iter().all(|node| node.kind != "LOCAL"),
+            "{statement}"
+        );
+    }
+    let analysis = parse(
+        "template<class T> struct Trait { using type = T; }; struct K { int v; };
+         int f(int a) {
+             Trait<int>::type* p; ::K* q; Trait<int>::type&& r = 3; ::K& s = *q;
+             p = &a; return *p + r + s.v;
+         }",
+    );
+    let f = function(&analysis);
+    for name in ["p", "q", "r", "s"] {
+        assert!(
+            f.cpg
+                .nodes
+                .iter()
+                .any(|node| node.kind == "LOCAL" && node.name.as_deref() == Some(name)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn template_keyword_calls_in_declarations_keep_their_arguments() {
+    let analysis = parse(
+        "template<class C> int f(int a) {
+             auto c = C::template page<1, 3>();
+             int d = C::template page<int, 3>(a), e = 2;
+             return c + d + e;
+         }",
+    );
+    let f = function(&analysis);
+    let locals: Vec<_> = f
+        .cpg
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "LOCAL")
+        .filter_map(|node| node.name.as_deref())
+        .collect();
+    assert_eq!(locals, ["c", "d", "e"]);
+    assert!(
+        f.cpg
+            .nodes
+            .iter()
+            .all(|node| node.name.as_deref() != Some("<operator>.lessThan"))
+    );
+}
+
+#[test]
+fn parenthesized_greater_than_in_type_arguments_keeps_the_declaration() {
+    let analysis = parse(
+        "template<class T> struct Outer { template<bool B> struct In { using type = T; }; };
+         int use(int);
+         int f(int a) { Outer<int>::In<(3 > 2)>::type x = use(a); return x; }",
+    );
+    let f = function(&analysis);
+    assert!(path(f, call(f, "use"), call(f, "<operator>.assignment")));
+}
