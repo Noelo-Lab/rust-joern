@@ -1242,7 +1242,9 @@ impl Parser<'_> {
                                     header.shared = Some((base_end, first, a));
                                 }
                                 self.add_function(start, cursor, header, prefix, false, functions);
-                            } else if let (Some(name), _) = self.declarator_name(a, b) {
+                            } else if !self.operator_declarator(start, b)
+                                && let (Some(name), _) = self.declarator_name(a, b)
+                            {
                                 self.bind_object(name, prefix);
                             }
                         }
@@ -1892,6 +1894,7 @@ impl Parser<'_> {
                 }
             }
             if !method
+                && !self.operator_declarator(from, at)
                 && !(from..at).any(|i| {
                     matches!(
                         self.text(i),
@@ -1912,6 +1915,14 @@ impl Parser<'_> {
             at += 1;
         }
         fields
+    }
+
+    /// `operator Foo *() const` declares no object named `Foo`.
+    fn operator_declarator(&self, start: usize, end: usize) -> bool {
+        self.cpp
+            && (start..end)
+                .take_while(|&i| self.text(i) != "=")
+                .any(|i| self.text(i) == "operator")
     }
 
     fn scalar_constructor_class(
