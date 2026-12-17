@@ -406,3 +406,31 @@ fn placement_new_as_unbraced_body_keeps_the_control_statement() {
         );
     }
 }
+
+#[test]
+fn global_scope_and_dependent_types_do_not_end_a_placement_new() {
+    let context = "template<class T> struct Traits { typedef T type; struct Node { Node(int); }; }; struct Item { Item(int); }; void after();";
+    for (statement, code) in [
+        ("::new (p) Item(n);", "::new (p) Item(n)"),
+        (
+            "if (n) ::new (static_cast<void *>(p)) Item(n);",
+            "::new (static_cast<void *>(p)) Item(n)",
+        ),
+        ("p = ::new (p) Item(n);", "::new (p) Item(n)"),
+        (
+            "new (p) typename Traits<T>::type(n);",
+            "new (p) typename Traits<T>::type(n)",
+        ),
+        ("new (p) Traits<T>::Node(n);", "new (p) Traits<T>::Node(n)"),
+    ] {
+        let analysis = parse(&format!(
+            "{context} template<class T> void f(Item *p, int n) {{ {statement} after(); }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        assert_eq!(f.cpg.nodes[allocation as usize].code, code);
+        assert!(path(f, allocation, call(f, "after")), "{statement}");
+    }
+    let analysis = parse("struct Item {}; void f(Item *p) { ::delete p; }");
+    call(function(&analysis), "<operator>.delete");
+}

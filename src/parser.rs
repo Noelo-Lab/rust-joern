@@ -5321,7 +5321,8 @@ impl Parser<'_> {
         {
             return false;
         }
-        if self.cpp && matches!(t, "new" | "delete" | "noexcept") {
+        if self.cpp && (matches!(t, "new" | "delete" | "noexcept") || self.global_allocation(start))
+        {
             return false;
         }
         if (self.cpp || t != "[")
@@ -7010,6 +7011,11 @@ impl Parser<'_> {
         self.pos = old_pos;
         self.limit = old_limit;
         expression
+    }
+
+    /// `::new` and `::delete` name the same operators as the unqualified forms.
+    fn global_allocation(&self, start: usize) -> bool {
+        self.cpp && self.text(start) == "::" && matches!(self.text(start + 1), "new" | "delete")
     }
 
     /// End of the placement list in `new (args) T`. A binary operator
@@ -8984,6 +8990,12 @@ impl Parser<'_> {
 
     fn prefix(&mut self) -> Expr {
         let start = self.pos;
+        if self.global_allocation(start) {
+            self.pos += 1;
+            let mut expression = self.prefix();
+            expression.span = self.span(start, self.pos);
+            return expression;
+        }
         let token = if self.cpp {
             alternative_operator(self.peek())
         } else {
@@ -9267,9 +9279,12 @@ impl Parser<'_> {
                     self.expect(")");
                 }
                 let type_start = self.pos;
-                let specifier_start =
-                    type_start + usize::from(!placement.is_empty() && self.at("::"));
+                let mut specifier_start = type_start + usize::from(self.at("typename"));
+                specifier_start += usize::from(self.text(specifier_start) == "::");
                 self.pos = self.specifier_end(specifier_start, self.limit);
+                while self.at("::") {
+                    self.pos = self.specifier_end(self.pos + 1, self.limit);
+                }
                 let type_end = self.pos;
                 while self.eat("*") {}
                 let type_name = self
