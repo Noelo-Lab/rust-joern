@@ -1323,7 +1323,14 @@ impl Parser<'_> {
                         self.pos = cursor + 1;
                         continue;
                     }
-                    if let Some(header) = header.filter(|h| h.name_start < base_end) {
+                    let template_prototype = self.cpp
+                        && self.record_depth == 0
+                        && self.text(start) == "template"
+                        && self.text(start + 1) == "<";
+                    if let Some(header) = header.filter(|h| {
+                        h.name_start < base_end
+                            || template_prototype && h.parameters_end + 1 == cursor
+                    }) {
                         // A C++ constructor has no return decl-specifier;
                         // specifier recovery may consume its class-name token.
                         self.add_function(start, cursor, header, prefix, false, functions);
@@ -1688,6 +1695,114 @@ impl Parser<'_> {
         Some(start)
     }
 
+    fn explicit_specialization_head(&self, start: usize) -> bool {
+        self.cpp
+            && self.text(start) == "template"
+            && self.text(start + 1) == "<"
+            && self.text(start + 2) == ">"
+    }
+
+    /// CDT cannot match `template<> f<A>(...)` with its primary template if
+    /// a type in its arguments or signature is unresolved.
+    fn unmatched_specialization(
+        &self,
+        return_start: usize,
+        header: &Header,
+        body_start: usize,
+        signature: &str,
+    ) -> bool {
+        let open = header.parameters_start - 1;
+        if !matches!(self.text(open - 1), ">" | ">>") {
+            return false;
+        }
+        let Some(arguments) =
+            (header.name_start..open).find(|&i| self.text(i) == "<" || self.text(i) == "operator")
+        else {
+            return false;
+        };
+        if self.text(arguments) == "operator" {
+            return false;
+        }
+        let trailing = (header.parameters_end + 1..body_start).find(|&i| self.text(i) == "->");
+        signature.contains("ANY")
+            || !self.type_names_resolve(return_start, header.name_start)
+            || !self.type_names_resolve(arguments + 1, open)
+            || trailing.is_some_and(|arrow| !self.type_names_resolve(arrow + 1, body_start))
+            || self
+                .split_ranges(header.parameters_start, header.parameters_end, ",")
+                .into_iter()
+                .any(|(a, b)| {
+                    a < b && !self.type_names_resolve(a, self.parameter_specifier_end(a, b))
+                })
+    }
+
+    fn type_names_resolve(&self, start: usize, end: usize) -> bool {
+        let mut i = start;
+        while i < end {
+            if let Some(after) = self.skip_attribute(i, end) {
+                i = after;
+                continue;
+            }
+            if self.tokens[i].kind != TokenKind::Identifier {
+                i += 1;
+                continue;
+            }
+            let from = i;
+            i += 1;
+            while i + 1 < end && self.text(i) == "::" {
+                i += 2;
+            }
+            let word = self.text(from);
+            let known = i == from + 1
+                && (self.type_word(word)
+                    || qualifier(word)
+                    || matches!(
+                        word,
+                        "auto" | "struct" | "class" | "union" | "enum" | "typename"
+                    )
+                    || self.explicit_types.contains(word));
+            if !known
+                && self
+                    .resolve_class_name(&(from..i).map(|at| self.text(at)).collect::<String>())
+                    .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn specialized_function_name(&self, start: usize, open: usize) -> Option<usize> {
+        if !self.explicit_specialization_head(start) || self.record_depth != 0 {
+            return None;
+        }
+        let mut depth = 0;
+        for cursor in (start + 3..open).rev() {
+            match self.text(cursor) {
+                ">" => depth += 1,
+                ">>" => depth += 2,
+                "<" if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let name = cursor - 1;
+                        return (name > start + 3
+                            && self.tokens[name].kind == TokenKind::Identifier
+                            && self.text(name - 1) != "operator"
+                            // `C::F<A>` specializes a member of class `C`.
+                            && (self.text(name - 1) != "::"
+                                || self.tokens[name - 2].kind == TokenKind::Identifier)
+                            && !self.type_word(self.text(name))
+                            && !qualifier(self.text(name)))
+                        .then_some(name);
+                    }
+                }
+                "(" | ")" | "[" | "]" | "{" | "}" | ";" => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
     fn function_header(&self, start: usize, end: usize) -> Option<Header> {
         self.function_header_in(start, end, false)
     }
@@ -1770,7 +1885,14 @@ impl Parser<'_> {
             }
             let mut name_end = i;
             let mut name_start = i - 1;
-            if operator_ids && name_start > start && self.text(name_start - 1) == "operator" {
+            if matches!(self.text(name_start), ">" | ">>")
+                && let Some(name) = self.specialized_function_name(declaration_start, i)
+            {
+                name_start = name;
+                // CDT gives explicit specializations the primary short name.
+                name_end = name + 1;
+            } else if operator_ids && name_start > start && self.text(name_start - 1) == "operator"
+            {
                 name_start -= 1;
             } else if operator_ids
                 && matches!(self.text(name_start), ")" | "]")
@@ -2951,7 +3073,21 @@ impl Parser<'_> {
                 self.binding_type(&return_binding_type)
             )
         });
-        let duplicate_binding = if definition && self.cpp && !header.name.contains("::") {
+        let explicit_specialization =
+            self.explicit_specialization_head(start) && self.text(header.name_start + 1) == "<";
+        let unmatched_specialization = definition
+            && self.explicit_specialization_head(start)
+            && self.unmatched_specialization(
+                return_start,
+                &header,
+                body_start,
+                binding_signature.as_deref().unwrap_or_default(),
+            );
+        // Different explicit template arguments can have the same function
+        // signature. Keep both written bodies under CDT's exported name.
+        let check_duplicate =
+            definition && self.cpp && !header.name.contains("::") && !explicit_specialization;
+        let duplicate_binding = if check_duplicate {
             let mut qualifiers = String::new();
             let mut cursor = header.parameters_end + 1;
             while cursor < body_start {
@@ -2989,7 +3125,17 @@ impl Parser<'_> {
                 .cloned()
                 .unwrap_or_default()
         };
-        let full_name = if duplicate_binding {
+        let full_name = if unmatched_specialization {
+            // CDT has no binding for this definition. Joern keeps it apart
+            // from the primary template under its name as written.
+            format!(
+                "{}:<unresolvedSignature>",
+                (header.name_start..header.parameters_start - 1)
+                    .map(|i| self.text(i))
+                    .collect::<String>()
+                    .replace("::", ".")
+            )
+        } else if duplicate_binding {
             format!("{}:<unresolvedSignature>", header.name.replace("::", "."))
         } else if self.cpp && !extern_c {
             format!(
