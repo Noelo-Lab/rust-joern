@@ -8178,11 +8178,11 @@ impl Parser<'_> {
             if self.text(i) == "("
                 && let Some(close) = self.matching(i, end)
                 && (i == start
-                    || (self.tokens[i - 1].kind != TokenKind::Identifier
-                        && !self.numeric_callee(i - 1)
-                        && !matches!(self.text(i - 1), ")" | "]")
+                    || !(self.tokens[i - 1].kind == TokenKind::Identifier
+                        || self.numeric_callee(i - 1)
+                        || matches!(self.text(i - 1), ")" | "]")
                         // `T<int>(...)` constructs a temporary of a template-id.
-                        && !(self.cpp
+                        || (self.cpp
                             && matches!(self.text(i - 1), ">" | ">>")
                             && self.template_id_end(start, i))))
             {
