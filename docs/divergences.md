@@ -6,6 +6,24 @@ graphs it affects and how to restore the reference behavior. Add an entry, newes
 first, in the change that introduces a divergence. Fixes that restore parity
 belong in regression fixtures, not here.
 
+## Casts of immediately invoked C++ lambdas keep the call
+
+**Recorded:** 2026-11-19, [PR #41](https://github.com/Noelo-Lab/rust-joern/pull/41).
+
+**Joern:** a statement such as `(void)[&] { tick(); }();` has no nodes, so
+`if (i) (void)[&] { tick(); }();` also loses its branch. Without the cast,
+Joern keeps both.
+
+**Rust Joern:** the cast keeps its operand. The lambda call and the branch stay
+in the CFG, as they do without the cast.
+
+**Why:** the cast discards only the result; the lambda still runs.
+
+**Affects:** the CPG, CFG, reaching definitions and DDG of C++ functions that
+cast such a call.
+
+**Reference behavior:** no option drops the statement.
+
 ## Placement new operand evaluation
 
 **Recorded:** 2026-11-12, standalone placement-new parser change.

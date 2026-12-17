@@ -7447,7 +7447,13 @@ impl Parser<'_> {
             .then(|| vec![("", 0usize)]);
         while i < end {
             if let Some(after) = self.lambda_end(i, end) {
-                i = after;
+                // An empty argument list can follow the lambda's body.
+                // Leave other parentheses subject to the normal scan.
+                i = if after + 1 < end && self.text(after) == "(" && self.text(after + 1) == ")" {
+                    after + 2
+                } else {
+                    after
+                };
                 continue;
             }
             // An operator-function-id (and its template arguments) is one
@@ -7875,6 +7881,20 @@ impl Parser<'_> {
         while i < end {
             if let Some(after) = self.lambda_end(i, end) {
                 i = after;
+                if i < end && self.text(i) == "(" {
+                    let Some(close) = self.matching(i, end) else {
+                        return true;
+                    };
+                    if close > i + 1
+                        && self
+                            .split_ranges(i + 1, close, ",")
+                            .into_iter()
+                            .any(|(a, b)| self.call_argument_problem(a, b))
+                    {
+                        return true;
+                    }
+                    i = close + 1;
+                }
                 continue;
             }
             if self.cpp
@@ -9213,7 +9233,11 @@ impl Parser<'_> {
                     let before = self.pos;
                     let old_field_designator = self.tokens[self.pos].kind == TokenKind::Identifier
                         && self.text(self.pos + 1) == ":";
-                    if self.at(".") || self.at("[") || old_field_designator {
+                    // A lambda can start an element; its capture list is no designator.
+                    if self.at(".")
+                        || (self.at("[") && self.lambda_end(self.pos, self.limit).is_none())
+                        || old_field_designator
+                    {
                         let mut designators = Vec::new();
                         if old_field_designator {
                             let field = self.pos;
