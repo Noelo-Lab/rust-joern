@@ -2893,6 +2893,19 @@ impl Parser<'_> {
                 .next()
                 .unwrap_or(&qualified_name)
                 .to_string()
+        } else if !self.cpp
+            && !self.cdt_failures
+            && (header.name_start..header.parameters_start - 1)
+                .any(|i| self.text(i) == "::" || (i > header.name_start && self.text(i) == "<"))
+            && !header.name.starts_with("operator")
+        {
+            // Decompiled `A::init`, `B::init` and `F<1>` share leaf names with
+            // each other and with C functions. PyJoern exports one method per
+            // full name, so a bare one would hide the other definitions.
+            (header.name_start..header.parameters_start - 1)
+                .map(|i| self.text(i))
+                .collect::<String>()
+                .replace("::", ".")
         } else if (header.name_start..header.parameters_start - 1).any(|i| self.text(i) == ")") {
             // A C function's outer declarator has no name when only its name
             // is grouped. FullNameProvider falls back to unresolvedNamespace;

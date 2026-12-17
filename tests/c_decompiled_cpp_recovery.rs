@@ -121,3 +121,28 @@ fn qualified_parameter_types_remain_problems() {
         ["F"]
     );
 }
+
+#[test]
+fn recovered_methods_do_not_replace_a_c_function_of_the_same_name() {
+    // PyJoern exports one method per full name, so these must stay distinct.
+    let source = "int init(int x) { if (x) return 1; return 2; }
+void A::init(void *self) { g(); }
+void B::init(void *self) { g(); h(); }
+int init<1>(int x) { return x; }";
+    let analysis = analyze(source, "decompiled.c", &options(false)).unwrap();
+    let methods: Vec<_> = analysis
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f.fullname.as_str()))
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("init", "init"),
+            ("init", "A.init"),
+            ("init", "B.init"),
+            ("init", "init<1>")
+        ]
+    );
+    assert!(analyze(source, "decompiled.c", &options(true)).is_err());
+}
