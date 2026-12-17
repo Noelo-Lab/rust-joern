@@ -546,8 +546,10 @@ def parse_code(
     keeps Joern's one parameter per declaration. A parameter list or expression
     that CDT fails to parse is still analyzed unless ``joern_cdt_failures``
     drops the definition or the expression's nodes as Joern does. C++
-    ``noexcept`` operands, block-scope ``static_assert`` and range-based ``for``
-    follow C++ evaluation unless ``joern_cpp_control_flow`` keeps Joern's CFG.
+    ``noexcept`` operands, block-scope ``static_assert``, range-based ``for``,
+    literal ``if constexpr``, ``if consteval`` and declaration conditions of
+    ``while`` and ``switch`` follow C++ evaluation unless
+    ``joern_cpp_control_flow`` keeps Joern's CFG.
     ``cpp_type_names`` carries caller-proved visible names for isolated C++
     source only; it supplies no layout or constructor effects. See
     docs/cpp-source-context.md. ``cpp_constructor_initializers`` is an opt-in

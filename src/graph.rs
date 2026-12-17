@@ -150,7 +150,8 @@ pub struct Options {
     /// no nodes for the expression. By default that code is still analyzed.
     pub joern_cdt_failures: bool,
     /// Lower C++ `noexcept` operands, block-scope `static_assert`, range-based
-    /// `for` and `if constexpr` as Joern 4.0.150 does for reference parity.
+    /// `for`, `if constexpr` and `if consteval` as Joern 4.0.150 does for
+    /// reference parity.
     /// By default they follow C++ evaluation.
     pub joern_cpp_control_flow: bool,
 }
