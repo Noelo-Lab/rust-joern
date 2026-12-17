@@ -11,6 +11,19 @@ use crate::{
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+fn literal_truth(condition: &Expr) -> Option<bool> {
+    match &condition.kind {
+        ExprKind::Identifier(value) if value == "true" => Some(true),
+        ExprKind::Identifier(value) if value == "false" => Some(false),
+        ExprKind::Literal(value) => match value.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            value => integer_truth(value),
+        },
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Fragment {
     entry: Option<NodeId>,
@@ -84,6 +97,10 @@ struct Builder<'a> {
     cpp: bool,
     graph: PropertyGraph,
     scopes: Vec<HashMap<String, (NodeId, String)>>,
+    /// Names declared in enclosing `for` initializers. c2cpg pops their scope
+    /// before the condition, but CDT still resolves them there, so they are
+    /// never function references or implicit member accesses.
+    for_initializer_names: Vec<Vec<String>>,
     functions: &'a HashSet<String>,
     methods: &'a HashMap<String, Vec<&'a Function>>,
     known_types: &'a HashSet<String>,
@@ -97,6 +114,7 @@ struct Builder<'a> {
     method_full_name: &'a str,
     method_scope: String,
     diagnostics: Vec<Diagnostic>,
+    diagnostic_spans: bool,
     try_depth: usize,
     joern_loop_conditions: bool,
     joern_cpp_control_flow: bool,
@@ -117,6 +135,7 @@ pub fn build(
         cpp,
         graph: PropertyGraph::default(),
         scopes: vec![HashMap::new()],
+        for_initializer_names: Vec::new(),
         functions: known_functions,
         methods: bindings.methods,
         known_types: bindings.known_types,
@@ -141,6 +160,7 @@ pub fn build(
                 .unwrap_or_default()
         },
         diagnostics: Vec::new(),
+        diagnostic_spans: options.diagnostic_spans,
         try_depth: 0,
         joern_loop_conditions: options.joern_loop_conditions,
         joern_cpp_control_flow: options.joern_cpp_control_flow,
@@ -326,6 +346,11 @@ impl Builder<'_> {
             self.edge(parent, child, "ARGUMENT", Some(argument.to_string()));
         }
     }
+    fn is_for_initializer_name(&self, name: &str) -> bool {
+        self.for_initializer_names
+            .iter()
+            .any(|names| names.iter().any(|n| n == name))
+    }
     fn binding(&self, name: &str) -> Option<&(NodeId, String)> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
@@ -353,6 +378,7 @@ impl Builder<'_> {
         let known_function = may_reference_function
             && binding.is_none()
             && !self.inherited_bindings.contains_key(name)
+            && !self.is_for_initializer_name(name)
             && self.functions.contains(name);
         let expected_signature = (known_function && self.cpp)
             .then(|| {
@@ -396,6 +422,7 @@ impl Builder<'_> {
         } else if let Some(type_name) = self.inherited_bindings.get(name) {
             self.graph.nodes[id as usize].type_name = Some(type_name.clone());
         } else if self.implicit_fields.contains_key(name)
+            && !self.is_for_initializer_name(name)
             && let Some(owner) = self.this_owner()
         {
             // CDT's non-cv-qualified member owner loses namespace/class
@@ -578,6 +605,12 @@ impl Builder<'_> {
             column: span.column,
             severity: "error".into(),
             message: message.into(),
+            span: self
+                .diagnostic_spans
+                .then_some(crate::graph::DiagnosticSpan {
+                    start_byte: span.start,
+                    end_byte: span.end,
+                }),
         });
     }
     fn control(&mut self, statement: &Stmt, parent: NodeId, name: &str) -> NodeId {
@@ -667,6 +700,7 @@ impl Builder<'_> {
                     && self.binding(name).is_none()
                     && !self.inherited_bindings.contains_key(name)
                     && self.implicit_fields.contains_key(name)
+                    && !self.is_for_initializer_name(name)
                     && self.implicit_field_scope_matches() =>
             {
                 let id = self.node(
@@ -1420,11 +1454,7 @@ impl Builder<'_> {
         if self.joern_loop_conditions {
             return false;
         }
-        match &condition.kind {
-            ExprKind::Identifier(value) => value == "true",
-            ExprKind::Literal(value) => value == "true" || integer_truth(value) == Some(true),
-            _ => false,
-        }
+        literal_truth(condition) == Some(true)
     }
     /// Joern 4.0.150 selects FOR children by `order`, rather than CONDITION
     /// edges. `slots` holds the initializer and each nonempty condition or
@@ -1496,6 +1526,18 @@ impl Builder<'_> {
         let flow = self.statement(statement, block, false);
         self.scopes.pop();
         flow
+    }
+    fn if_branch(&mut self, statement: &Stmt, parent: NodeId, discarded: bool) -> Fragment {
+        let diagnostic_count = self.diagnostics.len();
+        let flow = self.branch(statement, parent);
+        if discarded {
+            // The parsed subtree remains in the CPG. Its unresolved executable
+            // effects and labels cannot participate in this method's CFG.
+            self.diagnostics.truncate(diagnostic_count);
+            Fragment::default()
+        } else {
+            flow
+        }
     }
     fn declarations(
         &mut self,
@@ -1760,14 +1802,20 @@ impl Builder<'_> {
                 .into_iter()
                 .fold(Fragment::default(), Fragment::append),
             StmtKind::If {
+                is_constexpr,
                 condition,
                 consequence,
                 alternative,
             } => {
+                // Only a literal selects a branch here. Any other condition is
+                // value-dependent or needs constant evaluation: keep both.
+                let selected = (*is_constexpr && !self.joern_cpp_control_flow)
+                    .then(|| literal_truth(condition))
+                    .flatten();
                 let id = self.control(statement, parent, "IF");
                 self.scopes.push(HashMap::new());
                 let condition = self.condition(condition, id, true);
-                let yes = self.branch(consequence, id);
+                let yes = self.if_branch(consequence, id, selected == Some(false));
                 let no = alternative
                     .as_ref()
                     .map(|alternative| {
@@ -1778,9 +1826,13 @@ impl Builder<'_> {
                             Some("else"),
                         );
                         self.ast(id, else_id, None);
-                        self.branch(alternative, else_id)
+                        self.if_branch(alternative, else_id, selected == Some(true))
                     })
                     .unwrap_or_default();
+                if let Some(take_yes) = selected {
+                    self.scopes.pop();
+                    return if take_yes { yes } else { no };
+                }
                 let entry = condition.entry;
                 let mut fringe = if yes.entry.is_some() {
                     yes.fringe.clone()
@@ -1802,6 +1854,22 @@ impl Builder<'_> {
                 flow.edges.extend(links);
                 self.scopes.pop();
                 flow
+            }
+            // c2cpg 4.0.150 converts a while or switch whose condition is a
+            // declaration to no CFG at all, body included. The condition has
+            // no nodes, but the statement and its body keep theirs.
+            StmtKind::While { condition, body } | StmtKind::Switch { condition, body }
+                if self.joern_cpp_control_flow
+                    && matches!(condition.kind, ExprKind::Statement(_)) =>
+            {
+                let name = if matches!(statement.kind, StmtKind::While { .. }) {
+                    "WHILE"
+                } else {
+                    "SWITCH"
+                };
+                let id = self.control(statement, parent, name);
+                self.statement_parts(body, id);
+                Fragment::default()
             }
             StmtKind::While { condition, body } => {
                 let id = self.control(statement, parent, "WHILE");
@@ -1904,7 +1972,8 @@ impl Builder<'_> {
                     .unwrap_or_default();
                 // c2cpg converts the initializer in its own block scope and
                 // pops it before visiting the condition, update and body.
-                self.scopes.pop();
+                let names = self.scopes.pop().unwrap_or_default().into_keys().collect();
+                self.for_initializer_names.push(names);
                 self.scopes.push(HashMap::new());
                 let mut slots = vec![initial];
                 if let Some(condition) = condition {
@@ -1923,6 +1992,7 @@ impl Builder<'_> {
                 }
                 let flow = self.for_loop(id, slots, body);
                 self.scopes.pop();
+                self.for_initializer_names.pop();
                 flow
             }
             // CDT cannot parse a C++20 init-statement, so Joern has no loop.
@@ -2047,8 +2117,24 @@ impl Builder<'_> {
                 let mut fringe = try_flow.fringe.clone();
                 let entry = try_flow.entry;
                 for catch in catches {
-                    let catch_id = self.control(catch, id, "CATCH");
-                    let catch_flow = self.statement(catch, catch_id, false);
+                    let catch_id = self.control(&catch.body, id, "CATCH");
+                    self.scopes.push(HashMap::new());
+                    if let Some(parameter) = &catch.parameter {
+                        // Catch binding is lexical. The compatibility CFG
+                        // still does not model exception dispatch.
+                        let code = format!("{} {}", parameter.type_name, parameter.name);
+                        let local =
+                            self.node("LOCAL", &parameter.span, Some(&parameter.name), Some(&code));
+                        self.graph.nodes[local as usize].type_name =
+                            Some(parameter.type_name.clone());
+                        self.ast(catch_id, local, None);
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(parameter.name.clone(), (local, parameter.type_name.clone()));
+                    }
+                    let catch_flow = self.statement(&catch.body, catch_id, false);
+                    self.scopes.pop();
                     if let Some(target) = catch_flow.entry {
                         links.extend(try_flow.fringe.iter().map(|&source| [source, target]));
                     }
