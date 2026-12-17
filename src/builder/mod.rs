@@ -17,6 +17,19 @@ mod nodes;
 mod statements;
 use expressions::*;
 
+fn literal_truth(condition: &Expr) -> Option<bool> {
+    match &condition.kind {
+        ExprKind::Identifier(value) if value == "true" => Some(true),
+        ExprKind::Identifier(value) if value == "false" => Some(false),
+        ExprKind::Literal(value) => match value.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            value => integer_truth(value),
+        },
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Fragment {
     entry: Option<NodeId>,
@@ -41,6 +54,10 @@ struct Builder<'a> {
     cpp: bool,
     graph: PropertyGraph,
     scopes: Vec<HashMap<String, (NodeId, String)>>,
+    /// Names declared in enclosing `for` initializers. c2cpg pops their scope
+    /// before the condition, but CDT still resolves them there, so they are
+    /// never function references or implicit member accesses.
+    for_initializer_names: Vec<Vec<String>>,
     functions: &'a HashSet<String>,
     methods: &'a HashMap<String, Vec<&'a Function>>,
     known_types: &'a HashSet<String>,
@@ -53,7 +70,9 @@ struct Builder<'a> {
     lambda: bool,
     method_full_name: &'a str,
     method_scope: String,
+    class_specialization: Option<usize>,
     diagnostics: Vec<Diagnostic>,
+    diagnostic_spans: bool,
     try_depth: usize,
     joern_loop_conditions: bool,
     joern_cpp_control_flow: bool,
@@ -74,6 +93,7 @@ pub fn build(
         cpp,
         graph: PropertyGraph::default(),
         scopes: vec![HashMap::new()],
+        for_initializer_names: Vec::new(),
         functions: known_functions,
         methods: bindings.methods,
         known_types: bindings.known_types,
@@ -85,6 +105,7 @@ pub fn build(
         member_cv_qualified: function.member_cv_qualified,
         lambda: function.lambda,
         method_full_name: &function.full_name,
+        class_specialization: function.class_specialization,
         method_scope: if function.extern_c {
             String::new()
         } else {
@@ -98,6 +119,7 @@ pub fn build(
                 .unwrap_or_default()
         },
         diagnostics: Vec::new(),
+        diagnostic_spans: options.diagnostic_spans,
         try_depth: 0,
         joern_loop_conditions: options.joern_loop_conditions,
         joern_cpp_control_flow: options.joern_cpp_control_flow,

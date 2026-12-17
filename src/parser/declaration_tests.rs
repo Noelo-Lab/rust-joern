@@ -400,6 +400,66 @@ fn ordinary_function_names_do_not_become_operator_overloads() {
 }
 
 #[test]
+fn cdt_c_operator_is_an_ordinary_name() {
+    let cdt = |source| {
+        parse_with(
+            source,
+            false,
+            true,
+            &Options {
+                joern_cdt_failures: true,
+                ..Options::default()
+            },
+        )
+    };
+    let source = "unsigned int operator()(unsigned long *a, unsigned long b) { return b; }";
+    assert_eq!(parse(source, false).functions[0].name, "operator()");
+    let unit = cdt(source);
+    assert!(unit.diagnostics.is_empty(), "{:?}", unit.diagnostics);
+    assert_eq!(unit.functions[0].name, "operator");
+    assert!(!matches!(unit.functions[0].body.kind, StmtKind::Block(_)));
+    let unit = cdt("int operator(int n) { return n; }");
+    assert_eq!(unit.functions[0].name, "operator");
+    assert!(matches!(unit.functions[0].body.kind, StmtKind::Block(_)));
+}
+
+#[test]
+fn cdt_c_operator_statements_are_problems() {
+    let source =
+        "void f(int c) { long *p; p = c ? (long *)first second() : 0; L: p = operator new(8); }";
+    let unit = parse(source, false);
+    assert!(!unit.diagnostics.is_empty());
+    let StmtKind::Block(body) = &unit.functions[0].body.kind else {
+        panic!()
+    };
+    assert!(matches!(body[1].kind, StmtKind::Unknown(_)));
+    let StmtKind::Label { statement, .. } = &body[2].kind else {
+        panic!()
+    };
+    assert!(matches!(statement.kind, StmtKind::Expression(_)));
+    // CDT fails the unclosed conditional, and the assignment lacking its
+    // semicolon before `new(` drops the enclosing label.
+    let unit = parse_with(
+        source,
+        false,
+        true,
+        &Options {
+            joern_cdt_failures: true,
+            ..Options::default()
+        },
+    );
+    assert!(unit.diagnostics.is_empty(), "{:?}", unit.diagnostics);
+    let StmtKind::Block(body) = &unit.functions[0].body.kind else {
+        panic!()
+    };
+    assert!(matches!(body[1].kind, StmtKind::Problem));
+    assert!(matches!(
+        &body[2].kind,
+        StmtKind::Sequence(parts) if matches!(parts[0].kind, StmtKind::Problem)
+    ));
+}
+
+#[test]
 fn named_type_declaration_does_not_replace_a_function_binding() {
     let source = "struct sigaction { int handler; }; int sigaction(int, void *, void *); int f(int n) { sigaction local; sigaction(n, &local, 0); return n; } int multiply(int a, int b) { a*b; return a; }";
     for cpp in [false, true] {

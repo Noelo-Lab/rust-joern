@@ -71,6 +71,12 @@ impl Builder<'_> {
         }
     }
 
+    pub(super) fn is_for_initializer_name(&self, name: &str) -> bool {
+        self.for_initializer_names
+            .iter()
+            .any(|names| names.iter().any(|n| n == name))
+    }
+
     pub(super) fn binding(&self, name: &str) -> Option<&(NodeId, String)> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
@@ -99,6 +105,9 @@ impl Builder<'_> {
         let known_function = may_reference_function
             && binding.is_none()
             && !self.inherited_bindings.contains_key(name)
+            && !self.is_for_initializer_name(name)
+            // A data member hides a namespace function of the same name.
+            && !self.implicit_fields.contains_key(name)
             && self.functions.contains(name);
         let expected_signature = (known_function && self.cpp)
             .then(|| {
@@ -142,6 +151,7 @@ impl Builder<'_> {
         } else if let Some(type_name) = self.inherited_bindings.get(name) {
             self.graph.nodes[id as usize].type_name = Some(type_name.clone());
         } else if self.implicit_fields.contains_key(name)
+            && !self.is_for_initializer_name(name)
             && let Some(owner) = self.this_owner()
         {
             // CDT's non-cv-qualified member owner loses namespace/class
@@ -166,9 +176,11 @@ impl Builder<'_> {
             let Some(methods) = self.methods.get(key) else {
                 continue;
             };
+            let specialization = self.specialization_for_lookup(key);
             let candidates: Vec<_> = methods
                 .iter()
                 .copied()
+                .filter(|method| method.class_specialization == specialization)
                 .filter(|method| {
                     signature.is_none_or(|signature| {
                         method
@@ -178,6 +190,13 @@ impl Builder<'_> {
                     })
                 })
                 .collect();
+            if candidates.is_empty()
+                && methods
+                    .iter()
+                    .all(|m| m.class_specialization != specialization)
+            {
+                continue;
+            }
             let first = candidates.first()?;
             if candidates.iter().all(|method| {
                 method.full_name == first.full_name && method.return_type == first.return_type

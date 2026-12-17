@@ -9,12 +9,14 @@ impl Parser<'_> {
         end: usize,
         fields: &[(String, String)],
         functions: &[Function],
+        pointer_members: &HashMap<String, String>,
+        pointer_parameters: &HashMap<String, String>,
     ) -> Option<Vec<MemberInitialization>> {
         let mut entries = HashMap::new();
         for (a, b) in self.split_ranges(start, end, ",") {
             if a + 2 >= b
                 || self.tokens[a].kind != TokenKind::Identifier
-                || self.text(a + 1) != "("
+                || !matches!(self.text(a + 1), "(" | "{")
                 || self.matching(a + 1, b) != Some(b - 1)
                 || self.split_ranges(a + 2, b - 1, ",").len() != 1
                 || a + 2 == b - 1
@@ -35,7 +37,31 @@ impl Parser<'_> {
         for (member, expected_type) in fields {
             let &(a, b) = entries.get(member)?;
             let value = self.expression_range(a + 2, b - 1);
-            if !self.scalar_initialization_value(&value, expected_type, fields, functions) {
+            let supported = if self.text(a + 1) == "{" {
+                // List initialization rejects narrowing. Admit only literals
+                // whose destination and representability are established.
+                match (&value.kind, expected_type.as_str()) {
+                    (ExprKind::Literal(text), "int") => {
+                        // C++ guarantees at least a 16-bit int.
+                        (text == "0" || !text.starts_with('0'))
+                            && text.bytes().all(|byte| byte.is_ascii_digit())
+                            && text.parse::<i16>().is_ok()
+                    }
+                    (ExprKind::Literal(text), "bool") => matches!(text.as_str(), "true" | "false"),
+                    (ExprKind::Literal(text), ty) if ty.contains('*') => text == "nullptr",
+                    _ => false,
+                }
+            } else {
+                self.scalar_initialization_value(
+                    &value,
+                    expected_type,
+                    fields,
+                    functions,
+                    pointer_members.get(member).map(String::as_str),
+                    pointer_parameters,
+                )
+            };
+            if !supported {
                 return None;
             }
             plan.push(MemberInitialization {
@@ -84,6 +110,30 @@ impl Parser<'_> {
         self.pos = old_pos;
         self.limit = old_limit;
         expression
+    }
+
+    /// `::new` and `::delete` name the same operators as the unqualified forms.
+    pub(super) fn global_allocation(&self, start: usize) -> bool {
+        self.cpp && self.text(start) == "::" && matches!(self.text(start + 1), "new" | "delete")
+    }
+
+    /// End of the placement list in `new (args) T`. A binary operator
+    /// after the closing parenthesis does not begin an allocated type.
+    pub(super) fn cpp_new_placement_end(&self, start: usize, end: usize) -> Option<usize> {
+        if !self.cpp
+            || self.text(start) != "new"
+            || self.text(start + 1) != "("
+            || self.text(start.saturating_sub(1)) == "operator"
+        {
+            return None;
+        }
+        let close = self.matching(start + 1, end)?;
+        let next = close + 1;
+        (close > start + 2
+            && next < end
+            && (self.tokens[next].kind == TokenKind::Identifier || self.text(next) == "::")
+            && alternative_operator(self.text(next)) == self.text(next))
+        .then_some(close)
     }
 
     pub(super) fn initializer_expression_range(&mut self, start: usize, end: usize) -> Expr {
@@ -144,6 +194,27 @@ impl Parser<'_> {
         None
     }
 
+    /// Whether `start..end` has a `?` outside groups with no `:` after it.
+    pub(super) fn unclosed_conditional(&self, start: usize, end: usize) -> bool {
+        let mut open = 0usize;
+        let mut i = start;
+        while i < end {
+            match self.text(i) {
+                "(" | "[" | "{" | "<%" | "<:" => {
+                    if let Some(close) = self.matching(i, end) {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                "?" => open += 1,
+                ":" => open = open.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        open > 0
+    }
+
     /// CDT's postfix grammar calls any primary expression, including the
     /// numeric literals decompilers emit for unresolved absolute call targets.
     pub(super) fn numeric_callee(&self, i: usize) -> bool {
@@ -172,8 +243,12 @@ impl Parser<'_> {
             if self.cpp
                 && minimum <= 15
                 && op == "{"
-                && matches!(&left.kind, ExprKind::Identifier(name) if self.explicit_types.contains(name)
-                        && (!self.supplied_type_names.contains(name) || !self.variables.contains(name)))
+                && matches!(&left.kind, ExprKind::Identifier(name) if self.braced_type_name(name, start)
+                        // Header-stripped sources lack many type declarations.
+                        // Inside an expression, or when qualified, `T{...}`
+                        // can only be a braced temporary.
+                        || (!self.variables.contains(name) && (minimum >= 1 || name.contains("::"))))
+                && self.matching(self.pos, self.limit).is_some()
             {
                 let initializer = self.prefix();
                 left = Expr {
@@ -328,6 +403,15 @@ impl Parser<'_> {
                 };
                 continue;
             }
+            // A C++ pack expansion `f(seq)...` ends its element; it has no
+            // right operand, unlike the GNU range `a ... b`.
+            if self.cpp
+                && op == "..."
+                && matches!(self.text(self.pos + 1), "}" | "," | ")" | ">" | ">>" | ";")
+            {
+                self.pos += 1;
+                continue;
+            }
             let Some((precedence, right_associative)) = binary_precedence(&op) else {
                 break;
             };
@@ -372,6 +456,12 @@ impl Parser<'_> {
 
     pub(super) fn prefix(&mut self) -> Expr {
         let start = self.pos;
+        if self.global_allocation(start) {
+            self.pos += 1;
+            let mut expression = self.prefix();
+            expression.span = self.span(start, self.pos);
+            return expression;
+        }
         let token = if self.cpp {
             alternative_operator(self.peek())
         } else {
@@ -458,7 +548,11 @@ impl Parser<'_> {
                     let before = self.pos;
                     let old_field_designator = self.tokens[self.pos].kind == TokenKind::Identifier
                         && self.text(self.pos + 1) == ":";
-                    if self.at(".") || self.at("[") || old_field_designator {
+                    // A lambda can start an element; its capture list is no designator.
+                    if self.at(".")
+                        || (self.at("[") && self.lambda_end(self.pos, self.limit).is_none())
+                        || old_field_designator
+                    {
                         let mut designators = Vec::new();
                         if old_field_designator {
                             let field = self.pos;
@@ -639,11 +733,33 @@ impl Parser<'_> {
             }
             "new" if self.cpp => {
                 self.pos += 1;
+                let mut placement = Vec::new();
+                if let Some(close) = self.cpp_new_placement_end(start, self.limit) {
+                    self.pos += 1;
+                    while self.pos < close {
+                        placement.push(self.expression(1));
+                        if !self.eat(",") {
+                            break;
+                        }
+                        if self.pos == close {
+                            self.diagnose(close, close, "missing placement new argument");
+                            break;
+                        }
+                    }
+                    self.expect(")");
+                }
                 let type_start = self.pos;
-                self.pos = self.specifier_end(self.pos, self.limit);
+                let mut specifier_start = type_start + usize::from(self.at("typename"));
+                specifier_start += usize::from(self.text(specifier_start) == "::");
+                self.pos = self.specifier_end(specifier_start, self.limit);
+                while self.at("::") {
+                    self.pos = self.specifier_end(self.pos + 1, self.limit);
+                }
                 let type_end = self.pos;
                 while self.eat("*") {}
-                let type_name = self.clean_type(type_start, type_end).replace("::", ".");
+                let type_name = self
+                    .clean_type(specifier_start, type_end)
+                    .replace("::", ".");
                 let mut arguments = vec![Expr {
                     kind: ExprKind::TypeSpecifier {
                         code: self.raw(type_start, type_end),
@@ -655,6 +771,7 @@ impl Parser<'_> {
                     arguments.push(self.expression(0));
                     self.expect("]");
                 }
+                arguments.append(&mut placement);
                 if self.eat("(") {
                     while self.pos < self.limit && !self.at(")") {
                         arguments.push(self.expression(1));

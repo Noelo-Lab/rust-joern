@@ -625,7 +625,7 @@ impl Parser<'_> {
                     // reached this far.
                     Some(name) if renamed > named && after == name + 1 => {
                         let name = self.text(name).to_string();
-                        Rc::make_mut(&mut self.variables).insert(name.clone());
+                        self.variables.insert(&name);
                         vec![Declaration {
                             type_name: joern_clean_type(
                                 &(start..after - 1)
@@ -735,6 +735,16 @@ impl Parser<'_> {
             {
                 // A C++ member-pointer operator owns a qualified scope.
                 cursor += 2;
+            } else if self.cpp
+                && self.text(cursor) == "::"
+                && cursor > start
+                && matches!(self.text(cursor - 1), ">" | ">>")
+                && cursor + 1 < header.name_start
+                && self.tokens[cursor + 1].kind == TokenKind::Identifier
+            {
+                // A member of a template-id names the type, as in
+                // `std::vector<T>::iterator f()`.
+                cursor += 2;
             } else {
                 return true;
             }
@@ -775,7 +785,12 @@ impl Parser<'_> {
                 if self.text(i) == "(" {
                     i = self.matching(i, end).map_or(end, |close| close + 1);
                 }
-            } else if matches!(self.text(i), "->" | ":" | "requires") {
+            } else if matches!(self.text(i), "->" | ":" | "requires")
+                || (self.cpp
+                    && self.text(i) == "="
+                    && matches!(self.text(i + 1), "default" | "delete" | "0"))
+            {
+                // A defaulted, deleted or pure function is still a method.
                 return None;
             } else if matches!(self.text(i), "(" | "[") {
                 i = self.matching(i, end).map_or(end, |close| close + 1);
@@ -788,7 +803,14 @@ impl Parser<'_> {
         None
     }
 
-    pub(super) fn cdt_problem_declaration(&self, start: usize, end: usize) -> bool {
+    /// `declarator_name` spans the function's own name. Decompiled C++ spells
+    /// it `ns::F<A>`; by default only a `::` outside it stays a C problem.
+    pub(super) fn cdt_problem_declaration(
+        &self,
+        start: usize,
+        end: usize,
+        declarator_name: std::ops::Range<usize>,
+    ) -> bool {
         if (start..end).any(|i| self.tokens[i].macro_recovery) {
             return true;
         }
@@ -821,7 +843,9 @@ impl Parser<'_> {
                         && self.tokens[specifier_start].span.line == self.tokens[i + 1].span.line
                 })
                 || self.text(i) == "@"
-                || (!self.cpp && self.text(i) == "::")
+                || (!self.cpp
+                    && self.text(i) == "::"
+                    && (self.cdt_failures || !declarator_name.contains(&i)))
                 || (!self.cpp && self.text(i) == "[" && self.text(i + 1) == "[")
                 || (matches!(self.text(i), "__attribute__" | "__attribute")
                     && self.text(i + 1) == "("
@@ -1088,7 +1112,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn declaration_shape_problem(&self, start: usize, end: usize) -> bool {
-        let base_end = self.specifier_end(start, end);
+        let base_end = self.declaration_specifier_end(start, end);
         for i in start..base_end {
             if matches!(self.text(i), "struct" | "union" | "class" | "enum") {
                 let mut tag = i + 1;
@@ -1204,6 +1228,61 @@ impl Parser<'_> {
         })
     }
 
+    /// Under `joern_cdt_failures`, `N<A> x;` (or `= value`) whose template
+    /// name and single argument are both unknown names: the `<` and `>`.
+    pub(super) fn cdt_unknown_template_comparison(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        if !self.cpp || !self.cdt_failures || !self.in_function_body {
+            return None;
+        }
+        let qualified_name = |from: usize| {
+            let mut at = from + usize::from(self.text(from) == "::");
+            self.tokens
+                .get(at)
+                .filter(|t| t.kind == TokenKind::Identifier)?;
+            at += 1;
+            while self.text(at) == "::" && self.tokens.get(at + 1)?.kind == TokenKind::Identifier {
+                at += 2;
+            }
+            Some(at)
+        };
+        let unknown = |from: usize, to: usize| {
+            let name = self.raw(from, to);
+            (from..to).all(|i| {
+                !self.type_word(self.text(i))
+                    && !qualifier(self.text(i))
+                    && !matches!(
+                        self.text(i),
+                        "struct"
+                            | "class"
+                            | "union"
+                            | "enum"
+                            | "typename"
+                            | "template"
+                            | "operator"
+                    )
+            }) && self.resolve_class_name(&name).is_none()
+                && !self.types.contains(&name)
+                && !self.explicit_types.contains(&name)
+                && !self.variables.contains(self.text(from))
+        };
+        let open = qualified_name(start)?;
+        if self.text(open) != "<" || !unknown(start, open) {
+            return None;
+        }
+        let close = qualified_name(open + 1)?;
+        if self.text(close) != ">" || !unknown(open + 1, close) {
+            return None;
+        }
+        let object = close + 1;
+        (self.tokens.get(object)?.kind == TokenKind::Identifier
+            && (object + 1 == end || self.text(object + 1) == "="))
+            .then_some((open, close))
+    }
+
     pub(super) fn unclosed_conditional_literal(&self, start: usize, end: usize) -> bool {
         let mut pending = 0usize;
         let mut cursor = start;
@@ -1304,6 +1383,10 @@ impl Parser<'_> {
         if self.text(end.saturating_sub(1)) == ")" {
             let mut cursor = start;
             while cursor < end {
+                if let Some(close) = self.cpp_new_placement_end(cursor, end) {
+                    cursor = close + 2;
+                    continue;
+                }
                 if cursor > start
                     && self.tokens[cursor].kind == TokenKind::Identifier
                     && matches!(self.text(cursor - 1), ")" | "]")
@@ -1443,8 +1526,29 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether `start..end` ends with a complete operand: a name, literal,
+    /// subscript or call, but not a cast that still lacks its operand.
+    pub(super) fn c_operand_ends_at(&self, start: usize, end: usize) -> bool {
+        let last = end - 1;
+        match self.text(last) {
+            "]" => true,
+            ")" => (start..last)
+                .rev()
+                .find(|&open| self.text(open) == "(" && self.matching(open, end) == Some(last))
+                .is_some_and(|open| !self.is_type_range(open + 1, last)),
+            _ => matches!(
+                self.tokens[last].kind,
+                TokenKind::Identifier | TokenKind::Literal
+            ),
+        }
+    }
+
     pub(super) fn unpaired_expression_colon(&self, start: usize, end: usize) -> Option<usize> {
-        if !(start..end).any(|i| self.text(i) == ":") {
+        // CDT's C scanner reads `::` as two colons. Its expression ends at
+        // the first one after a complete operand, unless that one follows a
+        // leading label name.
+        let c_scope = !self.cpp && self.cdt_failures;
+        if !(start..end).any(|i| self.text(i) == ":" || (c_scope && self.text(i) == "::")) {
             return None;
         }
         let mut conditionals = 0usize;
@@ -1458,6 +1562,13 @@ impl Parser<'_> {
                     }
                 }
                 "?" => conditionals += 1,
+                "::" if c_scope
+                    && conditionals == 0
+                    && i > start + 1
+                    && self.c_operand_ends_at(start, i) =>
+                {
+                    return Some(i);
+                }
                 ":" if conditionals == 0 => return Some(i),
                 ":" => conditionals -= 1,
                 _ => {}
@@ -1489,9 +1600,16 @@ impl Parser<'_> {
         let mut delimiters = (start..end)
             .any(|token| self.text(token) == ":")
             .then(|| vec![("", 0usize)]);
+        let mut template_logical_or = None;
         while i < end {
             if let Some(after) = self.lambda_end(i, end) {
-                i = after;
+                // An empty argument list can follow the lambda's body.
+                // Leave other parentheses subject to the normal scan.
+                i = if after + 1 < end && self.text(after) == "(" && self.text(after + 1) == ")" {
+                    after + 2
+                } else {
+                    after
+                };
                 continue;
             }
             // An operator-function-id (and its template arguments) is one
@@ -1510,6 +1628,18 @@ impl Parser<'_> {
                         0
                     };
                 continue;
+            }
+            if self.cpp
+                && self.text(i) == "::"
+                && self.text(i + 2) == "<"
+                && template_logical_or.is_none_or(|after| after <= i)
+                && let Some(after) = self.cpp_expression_name_end(i, end, false)
+                && matches!(self.text(after - 1), ">" | ">>")
+                && alternative_operator(self.text(after)) == "||"
+            {
+                // The template closer is part of the left operand. It is
+                // not a comparison operator missing its right operand.
+                template_logical_or = Some(after);
             }
             if matches!(self.text(i), "@" | "#" | "##")
                 || (!self.cpp
@@ -1546,10 +1676,14 @@ impl Parser<'_> {
             }
             if text == "(" && self.text(i + 1) == ")" {
                 let previous = i.checked_sub(1).map(|index| self.text(index));
+                // A C++ template-id can name a type: `T<int>()` is a temporary.
                 let callable = i > start
                     && (self.tokens[i - 1].kind == TokenKind::Identifier
                         || self.numeric_callee(i - 1)
-                        || matches!(previous, Some(")" | "]")))
+                        || matches!(previous, Some(")" | "]"))
+                        || (self.cpp
+                            && matches!(previous, Some(">" | ">>"))
+                            && self.template_id_end(start, i)))
                     && !matches!(
                         previous,
                         Some(
@@ -1574,6 +1708,7 @@ impl Parser<'_> {
             };
             let infix_only = binary_precedence(operator).is_some()
                 && !matches!(operator, "," | "+" | "-" | "*" | "&" | "&&" | "...")
+                && template_logical_or != Some(i)
                 && !(self.cpp && matches!(operator, ">" | ">>"));
             if (operator == "?" || infix_only)
                 && (i == start
@@ -1692,6 +1827,20 @@ impl Parser<'_> {
         while i < end {
             if let Some(after) = self.lambda_end(i, end) {
                 i = after;
+                if i < end && self.text(i) == "(" {
+                    let Some(close) = self.matching(i, end) else {
+                        return true;
+                    };
+                    if close > i + 1
+                        && self
+                            .split_ranges(i + 1, close, ",")
+                            .into_iter()
+                            .any(|(a, b)| self.call_argument_problem(a, b))
+                    {
+                        return true;
+                    }
+                    i = close + 1;
+                }
                 continue;
             }
             if self.cpp
@@ -1861,9 +2010,13 @@ impl Parser<'_> {
             if self.text(i) == "("
                 && let Some(close) = self.matching(i, end)
                 && (i == start
-                    || (self.tokens[i - 1].kind != TokenKind::Identifier
-                        && !self.numeric_callee(i - 1)
-                        && !matches!(self.text(i - 1), ")" | "]")))
+                    || !(self.tokens[i - 1].kind == TokenKind::Identifier
+                        || self.numeric_callee(i - 1)
+                        || matches!(self.text(i - 1), ")" | "]")
+                        // `T<int>(...)` constructs a temporary of a template-id.
+                        || (self.cpp
+                            && matches!(self.text(i - 1), ">" | ">>")
+                            && self.template_id_end(start, i))))
             {
                 let type_id = self.is_type_range(i + 1, close);
                 if (!type_id && self.call_argument_problem(i, close + 1))
@@ -1932,8 +2085,12 @@ impl Parser<'_> {
                 return true;
             }
         }
+        let mut placement_types = Vec::new();
         let mut i = start;
         while i < end {
+            if let Some(close) = self.cpp_new_placement_end(i, end) {
+                placement_types.push(close + 1);
+            }
             if self.text(i) == "," && matches!(self.text(i.saturating_sub(1)), "(" | "[") {
                 // A comma needs a left operand. CDT replaces its complete
                 // containing condition rather than retaining partial calls.
@@ -1966,6 +2123,7 @@ impl Parser<'_> {
                     | "||"
                     | "^"
             ) && (i + 1 == end || matches!(self.text(i + 1), "," | ")" | "]"))
+                && !self.cpp_qualified_pointer_template_argument(start, i, end)
             {
                 return true;
             }
@@ -2050,6 +2208,7 @@ impl Parser<'_> {
                 && self.tokens[i].kind == TokenKind::Identifier
                 && matches!(self.text(i - 1), ")" | "]")
                 && !self.cast_group_ends_at(start, i - 1, end)
+                && !placement_types.contains(&i)
                 && (!self.cpp || alternative_operator(self.text(i)) == self.text(i))
             {
                 // An absent operator inside an argument or grouped operand
@@ -2124,7 +2283,7 @@ impl Parser<'_> {
         if self.cpp && self.unpaired_expression_colon(start, end).is_some() {
             return true;
         }
-        let base_end = self.specifier_end(start, end);
+        let base_end = self.declaration_specifier_end(start, end);
         for (a, b) in self.split_ranges(base_end, end, ",") {
             let (_, mut i) = self.declarator_name(a, b);
             while i < b {

@@ -123,6 +123,11 @@ impl Builder<'_> {
                 .iter()
                 .flat_map(|statement| self.statement_parts(statement, parent))
                 .collect(),
+            // A C `ns::f(x);` statement: no node, see `bare_label_problem`.
+            StmtKind::Label {
+                statement: following,
+                ..
+            } if matches!(following.kind, StmtKind::Problem) => Vec::new(),
             StmtKind::Label {
                 name,
                 statement: following,
@@ -269,14 +274,20 @@ impl Builder<'_> {
                 .into_iter()
                 .fold(Fragment::default(), Fragment::append),
             StmtKind::If {
+                is_constexpr,
                 condition,
                 consequence,
                 alternative,
             } => {
+                // Only a literal selects a branch here. Any other condition is
+                // value-dependent or needs constant evaluation: keep both.
+                let selected = (*is_constexpr && !self.joern_cpp_control_flow)
+                    .then(|| literal_truth(condition))
+                    .flatten();
                 let id = self.control(statement, parent, "IF");
                 self.scopes.push(HashMap::new());
                 let condition = self.condition(condition, id, true);
-                let yes = self.branch(consequence, id);
+                let yes = self.if_branch(consequence, id, selected == Some(false));
                 let no = alternative
                     .as_ref()
                     .map(|alternative| {
@@ -287,9 +298,13 @@ impl Builder<'_> {
                             Some("else"),
                         );
                         self.ast(id, else_id, None);
-                        self.branch(alternative, else_id)
+                        self.if_branch(alternative, else_id, selected == Some(true))
                     })
                     .unwrap_or_default();
+                if let Some(take_yes) = selected {
+                    self.scopes.pop();
+                    return if take_yes { yes } else { no };
+                }
                 let entry = condition.entry;
                 let mut fringe = if yes.entry.is_some() {
                     yes.fringe.clone()
@@ -312,6 +327,24 @@ impl Builder<'_> {
                 self.scopes.pop();
                 flow
             }
+            // c2cpg 4.0.150 converts a while or switch whose condition is a
+            // declaration to no CFG at all, body included. The condition has
+            // no nodes, but the statement and its body keep theirs.
+            StmtKind::While { condition, body } | StmtKind::Switch { condition, body }
+                if self.joern_cpp_control_flow
+                    && matches!(condition.kind, ExprKind::Statement(_)) =>
+            {
+                let name = if matches!(statement.kind, StmtKind::While { .. }) {
+                    "WHILE"
+                } else {
+                    "SWITCH"
+                };
+                let id = self.control(statement, parent, name);
+                self.statement_parts(body, id);
+                Fragment::default()
+            }
+            StmtKind::ConstevalIf(Some(body)) => self.statement(body, parent, false),
+            StmtKind::ConstevalIf(None) => Fragment::default(),
             StmtKind::While { condition, body } => {
                 let id = self.control(statement, parent, "WHILE");
                 self.scopes.push(HashMap::new());
@@ -323,6 +356,7 @@ impl Builder<'_> {
                     self.scopes.pop();
                     return flow;
                 }
+                let label_body = bare_label_problem(body);
                 let mut parts = self.statement_parts(body, id).into_iter();
                 let body = parts.next().unwrap_or_default();
                 let alternative = parts.next().unwrap_or_default();
@@ -331,6 +365,15 @@ impl Builder<'_> {
                 fringe.extend(&body.breaks);
                 fringe.extend(&alternative.fringe);
                 let mut links = Vec::new();
+                if let Some(target) = entry
+                    && label_body
+                    && body.entry.is_none()
+                    && alternative.entry.is_none()
+                {
+                    // c2cpg's CFG for a label is not empty, so the condition
+                    // loops on itself; an empty `{}` or a problem does not.
+                    links.extend(condition.fringe.iter().map(|&source| [source, target]));
+                }
                 if let Some(target) = body.entry {
                     links.extend(condition.fringe.iter().map(|&source| [source, target]));
                 }
@@ -403,7 +446,8 @@ impl Builder<'_> {
                     .unwrap_or_default();
                 // c2cpg converts the initializer in its own block scope and
                 // pops it before visiting the condition, update and body.
-                self.scopes.pop();
+                let names = self.scopes.pop().unwrap_or_default().into_keys().collect();
+                self.for_initializer_names.push(names);
                 self.scopes.push(HashMap::new());
                 let mut slots = vec![initial];
                 if let Some(condition) = condition {
@@ -422,6 +466,7 @@ impl Builder<'_> {
                 }
                 let flow = self.for_loop(id, slots, body);
                 self.scopes.pop();
+                self.for_initializer_names.pop();
                 flow
             }
             // CDT cannot parse a C++20 init-statement, so Joern has no loop.
@@ -546,8 +591,24 @@ impl Builder<'_> {
                 let mut fringe = try_flow.fringe.clone();
                 let entry = try_flow.entry;
                 for catch in catches {
-                    let catch_id = self.control(catch, id, "CATCH");
-                    let catch_flow = self.statement(catch, catch_id, false);
+                    let catch_id = self.control(&catch.body, id, "CATCH");
+                    self.scopes.push(HashMap::new());
+                    if let Some(parameter) = &catch.parameter {
+                        // Catch binding is lexical. The compatibility CFG
+                        // still does not model exception dispatch.
+                        let code = format!("{} {}", parameter.type_name, parameter.name);
+                        let local =
+                            self.node("LOCAL", &parameter.span, Some(&parameter.name), Some(&code));
+                        self.graph.nodes[local as usize].type_name =
+                            Some(parameter.type_name.clone());
+                        self.ast(catch_id, local, None);
+                        self.scopes
+                            .last_mut()
+                            .unwrap()
+                            .insert(parameter.name.clone(), (local, parameter.type_name.clone()));
+                    }
+                    let catch_flow = self.statement(&catch.body, catch_id, false);
+                    self.scopes.pop();
                     if let Some(target) = catch_flow.entry {
                         links.extend(try_flow.fringe.iter().map(|&source| [source, target]));
                     }
@@ -591,5 +652,17 @@ impl Builder<'_> {
                 flow.append(Fragment::single(id))
             }
         }
+    }
+}
+
+/// Whether a statement is, or a compound statement holds, a C label whose
+/// statement CDT could not parse, as in `ns::f(x);`.
+pub(super) fn bare_label_problem(statement: &Stmt) -> bool {
+    match &statement.kind {
+        StmtKind::Label { statement, .. } => matches!(statement.kind, StmtKind::Problem),
+        StmtKind::Block(statements) | StmtKind::Sequence(statements) => {
+            statements.iter().any(bare_label_problem)
+        }
+        _ => false,
     }
 }

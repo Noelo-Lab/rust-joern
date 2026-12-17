@@ -1,6 +1,48 @@
 use super::*;
 
 #[test]
+fn delimiter_index_keeps_only_balanced_groups() {
+    let source = "( [ ( ) } ) <% <: :> %> [ ( ] )";
+    let (tokens, _) = lex_preprocessed(source, true);
+    let missing = usize::MAX;
+    assert_eq!(
+        delimiter_ends(source, &tokens),
+        [
+            missing, missing, 3, missing, missing, missing, 9, 8, missing, missing, missing,
+            missing, missing, missing
+        ]
+    );
+}
+
+#[test]
+fn variable_name_checkpoints_restore_nested_scopes_and_isolate_macro_parsers() {
+    let mut names = VariableNames::default();
+    names.insert("global");
+    let outer = names.checkpoint();
+    names.insert("local");
+    let inner = names.checkpoint();
+    names.insert("global");
+    names.insert("local");
+    names.insert("nested");
+    let mut expansion = names.fork();
+    expansion.insert("macro_local");
+
+    names.restore(inner);
+    assert!(names.contains("global"));
+    assert!(names.contains("local"));
+    assert!(!names.contains("nested"));
+    assert!(!names.contains("macro_local"));
+    assert!(expansion.contains("nested"));
+    expansion.restore(0);
+    assert!(expansion.contains("nested"));
+    assert!(!expansion.contains("macro_local"));
+
+    names.restore(outer);
+    assert!(names.contains("global"));
+    assert!(!names.contains("local"));
+}
+
+#[test]
 fn named_pointer_and_reference_ambiguities_follow_cdt_bindings() {
     let source =
         include_str!("../../tests/fixtures/declaration-recovery/logical_declaration_boundaries.c");
@@ -369,4 +411,57 @@ fn cannot_silently_drop_control_flow() {
     );
     assert!(!unit.diagnostics.is_empty());
     assert_eq!(unit.functions.len(), 1);
+}
+
+#[test]
+fn c_scope_colons_follow_cdt_c_scanner() {
+    let source = "void f(int n) { int r; r = (int)ns::step(n); while (k()) { ns::step(n); } }";
+    let statements = |unit: &TranslationUnit| {
+        let StmtKind::Block(body) = &unit.functions[0].body.kind else {
+            panic!()
+        };
+        body.clone()
+    };
+    let unit = parse_with(
+        source,
+        false,
+        true,
+        &Options {
+            joern_cdt_failures: true,
+            ..Options::default()
+        },
+    );
+    assert!(unit.diagnostics.is_empty(), "{:?}", unit.diagnostics);
+    let body = statements(&unit);
+    // `r = (int)ns` lacks its semicolon before the second colon.
+    let StmtKind::Sequence(parts) = &body[1].kind else {
+        panic!("{:?}", body[1])
+    };
+    assert!(matches!(parts[0].kind, StmtKind::Problem));
+    assert!(matches!(&parts[1].kind,
+        StmtKind::Expression(Expr { kind: ExprKind::Binary { op, .. }, .. }) if op == "="));
+    // A compound item `ns::step(n);` is the label `ns` with a problem.
+    let StmtKind::While {
+        body: loop_body, ..
+    } = &body[2].kind
+    else {
+        panic!("{:?}", body[2])
+    };
+    let StmtKind::Block(items) = &loop_body.kind else {
+        panic!()
+    };
+    assert!(matches!(&items[0].kind, StmtKind::Label { name, statement }
+        if name == "ns" && matches!(statement.kind, StmtKind::Problem)));
+    // C++ reads `::` as a scope operator.
+    let unit = parse_with(
+        source,
+        true,
+        true,
+        &Options {
+            joern_cdt_failures: true,
+            ..Options::default()
+        },
+    );
+    let body = statements(&unit);
+    assert!(matches!(&body[1].kind, StmtKind::Expression(_)));
 }

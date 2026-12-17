@@ -99,11 +99,23 @@ impl Parser<'_> {
             // By default such a declaration stays a problem.
             let file_scope =
                 self.cdt_failures && !self.cpp && self.record_depth == 0 && prefix.is_empty();
-            let header = if is_typedef {
+            // Specialization arguments can contain expressions that resemble
+            // declarators. Recognize the record head before looking for a method.
+            let specialization =
+                (self.cpp && self.text(start) == "template" && self.text(cursor) == "{")
+                    .then(|| self.record_definition(start, cursor))
+                    .flatten()
+                    .filter(|(_, specialized)| *specialized);
+            let header = if is_typedef || specialization.is_some() {
                 None
             } else {
                 self.function_header_in(start, cursor, file_scope)
             };
+            if let Some(body) = header.as_ref().and_then(|header| {
+                self.constructor_body_after_initializers(header, prefix, cursor, self.limit)
+            }) {
+                cursor = body;
+            }
             // CDT accepts K&R definitions. Their parameter declarations contain
             // semicolons before the function body, unlike ordinary prototypes.
             if self.text(cursor) == ";"
@@ -178,7 +190,14 @@ impl Parser<'_> {
                         self.pos = cursor + 1;
                         continue;
                     }
-                    if let Some(header) = header.filter(|h| h.name_start < base_end) {
+                    let template_prototype = self.cpp
+                        && self.record_depth == 0
+                        && self.text(start) == "template"
+                        && self.text(start + 1) == "<";
+                    if let Some(header) = header.filter(|h| {
+                        h.name_start < base_end
+                            || template_prototype && h.parameters_end + 1 == cursor
+                    }) {
                         // A C++ constructor has no return decl-specifier;
                         // specifier recovery may consume its class-name token.
                         self.add_function(start, cursor, header, prefix, false, functions);
@@ -197,7 +216,9 @@ impl Parser<'_> {
                                     header.shared = Some((base_end, first, a));
                                 }
                                 self.add_function(start, cursor, header, prefix, false, functions);
-                            } else if let (Some(name), _) = self.declarator_name(a, b) {
+                            } else if !self.operator_declarator(start, b)
+                                && let (Some(name), _) = self.declarator_name(a, b)
+                            {
                                 self.bind_object(name, prefix);
                             }
                         }
@@ -211,7 +232,7 @@ impl Parser<'_> {
                                 if self.function_header(a, b).is_some() {
                                     // Still a function binding to CDT.
                                     let name = self.text(name).to_string();
-                                    Rc::make_mut(&mut self.variables).insert(name);
+                                    self.variables.insert(&name);
                                 } else {
                                     self.bind_object(name, prefix);
                                 }
@@ -224,7 +245,8 @@ impl Parser<'_> {
                 self.add_function(start, cursor, header, prefix, true, functions);
             } else {
                 let namespace = (start..cursor).find(|i| self.cpp && self.text(*i) == "namespace");
-                let class = self.record_definition(start, cursor);
+                let record = specialization.or_else(|| self.record_definition(start, cursor));
+                let class = record.map(|(introducer, _)| introducer);
                 let linkage = self.text(start) == "extern"
                     && self
                         .tokens
@@ -245,33 +267,88 @@ impl Parser<'_> {
                                 .get(*i)
                                 .is_some_and(|t| t.kind == TokenKind::Identifier)
                         })
-                        .map(|i| self.text(i).to_string())
+                        .map(|i| {
+                            let mut end = i + 1;
+                            if self.cpp && class.is_some() {
+                                while self.text(end) == "::"
+                                    && end + 1 < cursor
+                                    && self.tokens[end + 1].kind == TokenKind::Identifier
+                                {
+                                    end += 2;
+                                }
+                            }
+                            (i..end).map(|index| self.text(index)).collect::<String>()
+                        })
                         .unwrap_or_default();
                     if self.cpp && class.is_some() && !name.is_empty() {
+                        if self.class_specialization.is_some() {
+                            self.remember_class_alias(&name);
+                        }
                         self.types.insert(name.clone());
                         self.explicit_types.insert(name.clone());
                     }
-                    let nested = if name.is_empty() {
+                    let qualified_owner = (self.cpp && class.is_some())
+                        .then(|| {
+                            let (owner, member) = name.rsplit_once("::")?;
+                            self.resolve_class_name(owner)
+                                .map(|owner| format!("{owner}::{member}"))
+                        })
+                        .flatten();
+                    let nested = if let Some(owner) = qualified_owner {
+                        owner
+                    } else if name.is_empty() {
                         prefix.to_string()
                     } else if prefix.is_empty() {
                         name
                     } else {
                         format!("{prefix}::{name}")
                     };
+                    let outer_specialization = self.class_specialization;
+                    let outer_specialized_class = self.specialized_class.clone();
+                    if specialization.is_some() {
+                        self.class_specialization = Some(start);
+                        self.specialized_class = self
+                            .explicit_specialization_head(start)
+                            .then(|| self.explicit_specialization_type(start, cursor, &nested))
+                            .flatten()
+                            .map(|spelling| (nested.clone(), spelling));
+                    }
+                    let mut restore_class = None;
                     if self.cpp && class.is_some() && !nested.is_empty() {
-                        self.class_scopes.insert(nested.clone());
-                        let close = self.matching(cursor, self.limit).unwrap_or(self.limit);
-                        let fields = self.collect_class_fields(cursor + 1, close);
-                        self.scalar_constructor_classes.remove(&nested);
-                        if self.constructor_initializers
-                            && self.scalar_constructor_class(start, cursor, close, &fields)
-                        {
-                            self.scalar_constructor_classes.insert(nested.clone());
+                        let new_scope = self.class_scopes.insert(nested.clone());
+                        let outer_template = self.template_classes.contains(&nested);
+                        if self.explicit_specialization_head(start) {
+                            // The injected name of `template<> struct V<int>`
+                            // is the complete type, not a dependent one.
+                            self.template_classes.remove(&nested);
+                        } else if self.text(start) == "template" {
+                            self.template_classes.insert(nested.clone());
                         }
-                        self.class_fields.insert(nested.clone(), fields);
+                        if specialization.is_none()
+                            && let Some((_, parameters)) =
+                                self.simple_type_template_head(start, cursor)
+                        {
+                            self.primary_class_templates
+                                .insert(nested.clone(), parameters.len());
+                        }
+                        let close = self.matching(cursor, self.limit).unwrap_or(self.limit);
+                        let fields = self.collect_class_fields(&nested, cursor + 1, close);
+                        let outer_scalar = self.scalar_constructor_classes.remove(&nested);
+                        if self.constructor_initializers
+                            && let Some(pointer_types) = self
+                                .scalar_constructor_class(&nested, start, cursor, close, &fields)
+                        {
+                            self.scalar_constructor_classes
+                                .insert(nested.clone(), pointer_types);
+                        }
+                        let outer_fields = self.class_fields.insert(nested.clone(), fields);
+                        if self.class_specialization.is_some() {
+                            restore_class =
+                                Some((new_scope, outer_template, outer_scalar, outer_fields));
+                        }
                     }
                     let previous_linkage = self.extern_c;
-                    let outer_variables = class.map(|_| self.variables.clone());
+                    let variable_scope = class.map(|_| self.variables.checkpoint());
                     if self.cpp && class.is_some() {
                         self.class_alias_undo.push(HashMap::new());
                     }
@@ -283,23 +360,39 @@ impl Parser<'_> {
                     self.translation_scope(&nested, functions, true);
                     self.record_depth -= usize::from(class.is_some());
                     self.extern_c = previous_linkage;
-                    if let Some(variables) = outer_variables {
-                        self.variables = variables;
+                    self.class_specialization = outer_specialization;
+                    self.specialized_class = outer_specialized_class;
+                    // A specialization uses the same projected class name as
+                    // the primary template, but owns a different member scope.
+                    if let Some((new_scope, outer_template, outer_scalar, outer_fields)) =
+                        restore_class
+                    {
+                        if outer_template {
+                            self.template_classes.insert(nested.clone());
+                        } else {
+                            self.template_classes.remove(&nested);
+                        }
+                        if new_scope {
+                            self.class_scopes.remove(&nested);
+                        }
+                        if let Some(pointer_types) = outer_scalar {
+                            self.scalar_constructor_classes
+                                .insert(nested.clone(), pointer_types);
+                        } else {
+                            self.scalar_constructor_classes.remove(&nested);
+                        }
+                        if let Some(fields) = outer_fields {
+                            self.class_fields.insert(nested.clone(), fields);
+                        } else {
+                            self.class_fields.remove(&nested);
+                        }
+                    }
+                    if let Some(scope) = variable_scope {
+                        self.variables.restore(scope);
                     }
                     if self.cpp && class.is_some() {
-                        for (name, undo) in self.class_alias_undo.pop().unwrap() {
-                            if let Some(alias) = undo.alias {
-                                self.type_aliases.insert(name.clone(), alias);
-                            } else {
-                                self.type_aliases.remove(&name);
-                            }
-                            if !undo.was_type {
-                                self.types.remove(&name);
-                            }
-                            if !undo.was_explicit {
-                                self.explicit_types.remove(&name);
-                            }
-                        }
+                        let aliases = self.class_alias_undo.pop().unwrap();
+                        self.restore_aliases(aliases);
                     }
                     self.expect("}");
                     // Names after an anonymous record, including typedef aliases.
@@ -385,7 +478,7 @@ impl Parser<'_> {
             }
             self.object_bindings.insert(name.clone());
         }
-        Rc::make_mut(&mut self.variables).insert(name);
+        self.variables.insert(&name);
     }
 
     pub(super) fn declaration_end(&self, start: usize) -> usize {
@@ -450,29 +543,36 @@ impl Parser<'_> {
         None
     }
 
-    pub(super) fn record_definition(&self, start: usize, end: usize) -> Option<usize> {
+    pub(super) fn record_definition(&self, start: usize, end: usize) -> Option<(usize, bool)> {
         // A template parameter's `class` is not the record introducer, and
         // its default argument is not an object initializer.
-        let mut start = start;
-        while self.cpp && self.text(start) == "template" && self.text(start + 1) == "<" {
-            start = self.angle_close(start + 1, end)? + 1;
-        }
-        if (start..end).any(|i| self.text(i) == "=") {
-            return None;
-        }
+        let head = self.after_template_heads(start, end)?;
         let introducer =
-            (start..end).find(|i| matches!(self.text(*i), "struct" | "class" | "union"))?;
+            (head..end).find(|i| matches!(self.text(*i), "struct" | "class" | "union"))?;
         // In C++, the class/struct token in an enum-key does not introduce a
         // record scope. Its brace body contains enumerators, not members.
-        if self.cpp && introducer > start && self.text(introducer - 1) == "enum" {
+        if self.cpp && introducer > head && self.text(introducer - 1) == "enum" {
             return None;
         }
         let mut after = introducer + 1;
         while let Some(next) = self.skip_attribute(after, end) {
             after = next;
         }
+        let mut specialized = false;
         if after < end && self.tokens[after].kind == TokenKind::Identifier {
             after += 1;
+            // Decompiled C++ declares `class ns::Record { ... }` in C output.
+            while (self.cpp || !self.cdt_failures)
+                && self.text(after) == "::"
+                && after + 1 < end
+                && self.tokens[after + 1].kind == TokenKind::Identifier
+            {
+                after += 2;
+            }
+            if head > start && introducer == head && self.text(after) == "<" {
+                after = self.record_specialization_close(after, end)? + 1;
+                specialized = true;
+            }
         }
         while after < end {
             if let Some(next) = self.skip_attribute(after, end) {
@@ -483,7 +583,177 @@ impl Parser<'_> {
                 break;
             }
         }
-        (after == end || self.text(after) == ":").then_some(introducer)
+        let check_start = if specialized { after } else { head };
+        ((after == end || self.text(after) == ":")
+            && !(check_start..end).any(|i| self.text(i) == "="))
+        .then_some((introducer, specialized))
+    }
+
+    /// `Buffer<int>` for the body of `template <> struct Buffer<int>`.
+    pub(super) fn explicit_specialization_type(
+        &self,
+        start: usize,
+        end: usize,
+        name: &str,
+    ) -> Option<String> {
+        let open = (start + 3..end).find(|&i| self.text(i) == "<")?;
+        let close = self.record_specialization_close(open, end)?;
+        let (arguments, _) = self.template_arguments(&self.raw(open, close + 1), &[])?;
+        Some(format!("{name}<{arguments}>"))
+    }
+
+    pub(super) fn record_specialization_close(&self, open: usize, end: usize) -> Option<usize> {
+        let mut depth = 1;
+        let mut cursor = open + 1;
+        while cursor < end {
+            match self.text(cursor) {
+                "<" => depth += 1,
+                ">" => depth -= 1,
+                ">>" => depth -= 2,
+                "(" | "[" | "{" => cursor = self.matching(cursor, end)?,
+                ")" | "]" | "}" | ";" => return None,
+                _ => {}
+            }
+            if depth <= 0 {
+                return (depth == 0).then_some(cursor);
+            }
+            cursor += 1;
+        }
+        None
+    }
+
+    pub(super) fn after_template_heads(&self, mut start: usize, end: usize) -> Option<usize> {
+        while self.cpp && self.text(start) == "template" && self.text(start + 1) == "<" {
+            let mut cursor = start + 2;
+            let mut depth = 1;
+            while cursor < end && depth > 0 {
+                match self.text(cursor) {
+                    "(" | "[" | "<:" | "{" | "<%" => {
+                        cursor = self.matching(cursor, end)? + 1;
+                        continue;
+                    }
+                    ")" | "]" | ":>" | "}" | "%>" | ";" => return None,
+                    "<" => depth += 1,
+                    ">" => depth -= 1,
+                    ">>" => depth -= 2,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            start = cursor;
+        }
+        Some(start)
+    }
+
+    pub(super) fn explicit_specialization_head(&self, start: usize) -> bool {
+        self.cpp
+            && self.text(start) == "template"
+            && self.text(start + 1) == "<"
+            && self.text(start + 2) == ">"
+    }
+
+    /// CDT cannot match `template<> f<A>(...)` with its primary template if
+    /// a type in its arguments or signature is unresolved.
+    pub(super) fn unmatched_specialization(
+        &self,
+        return_start: usize,
+        header: &Header,
+        body_start: usize,
+        signature: &str,
+    ) -> bool {
+        let open = header.parameters_start - 1;
+        if !matches!(self.text(open - 1), ">" | ">>") {
+            return false;
+        }
+        let Some(arguments) =
+            (header.name_start..open).find(|&i| self.text(i) == "<" || self.text(i) == "operator")
+        else {
+            return false;
+        };
+        if self.text(arguments) == "operator" {
+            return false;
+        }
+        let trailing = (header.parameters_end + 1..body_start).find(|&i| self.text(i) == "->");
+        signature.contains("ANY")
+            || !self.type_names_resolve(return_start, header.name_start)
+            || !self.type_names_resolve(arguments + 1, open)
+            || trailing.is_some_and(|arrow| !self.type_names_resolve(arrow + 1, body_start))
+            || self
+                .split_ranges(header.parameters_start, header.parameters_end, ",")
+                .into_iter()
+                .any(|(a, b)| {
+                    a < b && !self.type_names_resolve(a, self.parameter_specifier_end(a, b))
+                })
+    }
+
+    pub(super) fn type_names_resolve(&self, start: usize, end: usize) -> bool {
+        let mut i = start;
+        while i < end {
+            if let Some(after) = self.skip_attribute(i, end) {
+                i = after;
+                continue;
+            }
+            if self.tokens[i].kind != TokenKind::Identifier {
+                i += 1;
+                continue;
+            }
+            let from = i;
+            i += 1;
+            while i + 1 < end && self.text(i) == "::" {
+                i += 2;
+            }
+            let word = self.text(from);
+            let known = i == from + 1
+                && (self.type_word(word)
+                    || qualifier(word)
+                    || matches!(
+                        word,
+                        "auto" | "struct" | "class" | "union" | "enum" | "typename"
+                    )
+                    || self.explicit_types.contains(word));
+            if !known
+                && self
+                    .resolve_class_type(&(from..i).map(|at| self.text(at)).collect::<String>())
+                    .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn specialized_function_name(&self, start: usize, open: usize) -> Option<usize> {
+        if !self.explicit_specialization_head(start) || self.record_depth != 0 {
+            return None;
+        }
+        let mut depth = 0;
+        for cursor in (start + 3..open).rev() {
+            match self.text(cursor) {
+                ">" => depth += 1,
+                ">>" => depth += 2,
+                "<" if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let name = cursor - 1;
+                        return (name > start + 3
+                            && self.tokens[name].kind == TokenKind::Identifier
+                            && self.text(name - 1) != "operator"
+                            // `C::F<A>` specializes a member of class `C`.
+                            && (self.text(name - 1) != "::"
+                                || self.tokens[name - 2].kind == TokenKind::Identifier)
+                            && !self.type_word(self.text(name))
+                            && !qualifier(self.text(name)))
+                        .then_some(name);
+                    }
+                }
+                "(" | ")" | "[" | "]" | "{" | "}" | ";" => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     pub(super) fn function_header(&self, start: usize, end: usize) -> Option<Header> {
@@ -497,6 +767,13 @@ impl Parser<'_> {
         end: usize,
         c_file_scope: bool,
     ) -> Option<Header> {
+        // The owner check below reads the declaration's own template head,
+        // even if the declarator scan starts after it.
+        let declaration_start = start;
+        // Defaults in a template head are outside the declarator. In
+        // particular, their '=' does not start an object initializer. A head
+        // with a bare '<' comparison keeps the ordinary recovery.
+        let start = self.after_template_heads(start, end).unwrap_or(start);
         if matches!(self.text(start), "static_assert" | "_Static_assert")
             || (self.cpp && self.text(start) == "using")
         {
@@ -554,28 +831,48 @@ impl Parser<'_> {
                 i = close + 1;
                 continue;
             }
-            if self.text(i - 1) == "operator" && close == i + 1 && self.text(close + 1) == "(" {
+            // CDT's C parser has no operator-function-ids: `operator` is a name.
+            let operator_ids = self.cpp || !self.cdt_failures;
+            if operator_ids
+                && self.text(i - 1) == "operator"
+                && close == i + 1
+                && self.text(close + 1) == "("
+            {
                 i = close + 1;
                 continue;
             }
             let mut name_end = i;
             let mut name_start = i - 1;
-            if name_start > start && self.text(name_start - 1) == "operator" {
+            if matches!(self.text(name_start), ">" | ">>")
+                && let Some(name) = self.specialized_function_name(declaration_start, i)
+            {
+                name_start = name;
+                // CDT gives explicit specializations the primary short name.
+                name_end = name + 1;
+            } else if operator_ids && name_start > start && self.text(name_start - 1) == "operator"
+            {
                 name_start -= 1;
-            } else if matches!(self.text(name_start), ")" | "]")
+            } else if operator_ids
+                && matches!(self.text(name_start), ")" | "]")
                 && name_start > start
                 && matches!(self.text(name_start - 1), "(" | "[")
                 && name_start >= 2
                 && self.text(name_start - 2) == "operator"
             {
                 name_start -= 2;
-            } else if self.text(name_start) == "]"
+            } else if operator_ids
+                && self.text(name_start) == "]"
                 && name_start >= start + 3
                 && self.text(name_start - 1) == "["
                 && matches!(self.text(name_start - 2), "new" | "delete")
                 && self.text(name_start - 3) == "operator"
             {
                 name_start -= 3;
+            } else if let Some(open) = self.c_template_declarator(start, name_start, end) {
+                // Decompiled C++ names an instantiation `F<A>(...)`. As in
+                // Joern's C++ frontend, the function is named `F`.
+                name_end = open;
+                name_start = open - 1;
             } else if self.tokens[name_start].kind != TokenKind::Identifier
                 || self.type_word(self.text(name_start))
                 || qualifier(self.text(name_start))
@@ -586,11 +883,37 @@ impl Parser<'_> {
             if name_start > start && self.text(name_start - 1) == "~" {
                 name_start -= 1;
             }
-            while name_start >= start + 2
-                && self.text(name_start - 1) == "::"
-                && self.tokens[name_start - 2].kind == TokenKind::Identifier
-            {
-                name_start -= 2;
+            let mut owner_arguments = None;
+            while name_start >= start + 2 && self.text(name_start - 1) == "::" {
+                let component_end = name_start - 1;
+                if self.tokens[component_end - 1].kind == TokenKind::Identifier {
+                    name_start -= 2;
+                } else if owner_arguments.is_none()
+                    && let Some((open, count)) =
+                        self.primary_template_owner_arguments(declaration_start, component_end)
+                {
+                    owner_arguments = Some((open..component_end, count, name_start));
+                    name_start = open - 1;
+                } else {
+                    break;
+                }
+            }
+            let mut primary_template_name = None;
+            if let Some((arguments, count, fallback)) = owner_arguments {
+                let qualified = (name_start..name_end)
+                    .filter(|i| !arguments.contains(i))
+                    .map(|i| self.text(i))
+                    .collect::<String>();
+                if qualified
+                    .rsplit_once("::")
+                    .and_then(|(owner, _)| self.resolve_class_name(owner))
+                    .and_then(|owner| self.primary_class_templates.get(&owner))
+                    == Some(&count)
+                {
+                    primary_template_name = Some(qualified);
+                } else {
+                    name_start = fallback;
+                }
             }
             if (start..name_start).any(|n| self.text(n) == "=" || self.text(n) == ":") {
                 i = close + 1;
@@ -624,15 +947,14 @@ impl Parser<'_> {
                 continue;
             }
             // Handle operator names without spaces; ordinary qualified names use ::.
-            if name_start > start && self.text(name_start - 1) == "operator" {
+            if operator_ids && name_start > start && self.text(name_start - 1) == "operator" {
                 name_start -= 1;
             }
             if name_start >= name_end {
                 name_end = i;
             }
-            let name = (name_start..name_end)
-                .map(|n| self.text(n))
-                .collect::<String>();
+            let name = primary_template_name
+                .unwrap_or_else(|| (name_start..name_end).map(|i| self.text(i)).collect());
             return Some(Header {
                 name,
                 name_start,
@@ -642,6 +964,96 @@ impl Parser<'_> {
                 shared: None,
                 outer_parameters: None,
             });
+        }
+        None
+    }
+
+    /// The owner's injected class name may repeat the primary template's
+    /// type parameters, as in `template<class T> int Box<T>::size()`.
+    /// Keep specialization arguments distinct by leaving them out of this path.
+    pub(super) fn primary_template_owner_arguments(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        if self.text(end - 1) != ">" {
+            return None;
+        }
+        let (head_close, parameters) = self.simple_type_template_head(start, end)?;
+        let open = (head_close + 2..end - 1)
+            .rev()
+            .find(|&i| self.text(i) == "<")?;
+        if self.tokens[open - 1].kind != TokenKind::Identifier {
+            return None;
+        }
+        let arguments = self.split_ranges(open + 1, end - 1, ",");
+        (parameters.len() == arguments.len()
+            && parameters
+                .iter()
+                .zip(arguments)
+                .all(|(&(a, _), (x, y))| y == x + 1 && self.text(a + 1) == self.text(x)))
+        .then_some((open, parameters.len()))
+    }
+
+    pub(super) fn simple_type_template_head(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, Vec<(usize, usize)>)> {
+        if !self.cpp || self.text(start) != "template" || self.text(start + 1) != "<" {
+            return None;
+        }
+        let close = self.angle_close(start + 1, end)?;
+        let parameters = self.split_ranges(start + 2, close, ",");
+        (!parameters.is_empty()
+            && parameters.iter().all(|&(a, b)| {
+                b == a + 2
+                    && matches!(self.text(a), "class" | "typename")
+                    && self.tokens[a + 1].kind == TokenKind::Identifier
+            }))
+        .then_some((close, parameters))
+    }
+
+    /// The `<` of a template-id declarator such as `EmitCopy<true>(...)` in a
+    /// file-scope C definition, which only decompiled C++ produces. CDT has no
+    /// method for it, so `joern_cdt_failures` keeps it a problem.
+    pub(super) fn c_template_declarator(
+        &self,
+        start: usize,
+        close: usize,
+        end: usize,
+    ) -> Option<usize> {
+        if self.cpp
+            || self.cdt_failures
+            || self.in_function_body
+            || self.record_depth != 0
+            || self.text(end) != "{"
+            || !matches!(self.text(close), ">" | ">>")
+        {
+            return None;
+        }
+        let (mut angles, mut groups) = (0usize, 0usize);
+        let mut at = close + 1;
+        while at > start {
+            at -= 1;
+            match self.text(at) {
+                ">" => angles += 1,
+                ">>" => angles += 2,
+                "<" if groups == 0 => {
+                    angles = angles.checked_sub(1)?;
+                    if angles == 0 {
+                        let name = at.checked_sub(1).filter(|&name| name >= start)?;
+                        return (self.tokens[name].kind == TokenKind::Identifier
+                            && !self.type_word(self.text(name))
+                            && !qualifier(self.text(name)))
+                        .then_some(at);
+                    }
+                }
+                ")" | "]" => groups += 1,
+                "(" | "[" => groups = groups.checked_sub(1)?,
+                ";" | "{" | "}" | "=" => return None,
+                _ => {}
+            }
         }
         None
     }
@@ -708,12 +1120,91 @@ impl Parser<'_> {
         Some(header)
     }
 
+    /// A top-level brace can belong to a member initializer rather than to
+    /// the compound statement. Only move past a complete initializer list.
+    pub(super) fn constructor_body_after_initializers(
+        &self,
+        header: &Header,
+        scope: &str,
+        first_brace: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        if !self.cpp || self.text(first_brace) != "{" {
+            return None;
+        }
+        let mut cursor = self.initializer_list_colon(header.parameters_end + 1, first_brace)?;
+        let constructor = match header.name.rsplit_once("::") {
+            // An isolated definition may name a class this unit lacks.
+            Some((owner, name)) => {
+                let owner = owner.split('<').next().unwrap_or(owner);
+                owner.rsplit("::").next() == Some(name)
+            }
+            None => {
+                self.class_scopes.contains(scope) && scope.rsplit("::").next() == Some(&header.name)
+            }
+        };
+        if !constructor {
+            return None;
+        }
+        loop {
+            let open = self.member_initializer_group(cursor + 1, limit)?;
+            cursor = self.matching(open, limit)? + 1;
+            if self.text(cursor) == "..." {
+                cursor += 1;
+            }
+            match self.text(cursor) {
+                "{" => return (cursor < limit && cursor > first_brace).then_some(cursor),
+                "," => (),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The `(` or `{` after a mem-initializer-id: a member, or a base class
+    /// that may be qualified and carry template arguments.
+    pub(super) fn member_initializer_group(&self, mut at: usize, limit: usize) -> Option<usize> {
+        if self.text(at) == "::" {
+            at += 1;
+        }
+        loop {
+            if matches!(self.text(at), "typename" | "template") {
+                at += 1;
+            }
+            if at >= limit || self.tokens[at].kind != TokenKind::Identifier {
+                return None;
+            }
+            at += 1;
+            if self.text(at) == "<" {
+                at = self.record_specialization_close(at, limit)? + 1;
+            }
+            if self.text(at) != "::" {
+                return (at < limit && matches!(self.text(at), "(" | "{")).then_some(at);
+            }
+            at += 1;
+        }
+    }
+
+    pub(super) fn initializer_list_colon(&self, start: usize, end: usize) -> Option<usize> {
+        let mut cursor = start;
+        while cursor < end {
+            match self.text(cursor) {
+                ":" => return Some(cursor),
+                "(" | "[" => cursor = self.matching(cursor, end)? + 1,
+                "?" => return None,
+                _ => cursor += 1,
+            }
+        }
+        None
+    }
+
     pub(super) fn scalar_initialization_value(
         &self,
         value: &Expr,
         expected_type: &str,
         fields: &[(String, String)],
         functions: &[Function],
+        member_pointer_spelling: Option<&str>,
+        pointer_parameters: &HashMap<String, String>,
     ) -> bool {
         let scalar_type = |ty: &str| {
             !ty.is_empty()
@@ -742,6 +1233,12 @@ impl Parser<'_> {
             scalar_type(ty) && !expected_type.contains('*') && !ty.contains('*')
         };
         match &value.kind {
+            ExprKind::Identifier(name) if expected_type.contains('*') => member_pointer_spelling
+                .is_some_and(|spelling| {
+                    pointer_parameters
+                        .get(name)
+                        .is_some_and(|ty| ty == spelling)
+                }),
             ExprKind::Identifier(name) => self
                 .variable_types
                 .get(name)
@@ -766,9 +1263,14 @@ impl Parser<'_> {
                     false
                 }
             }
-            ExprKind::Bracketed(inner) => {
-                self.scalar_initialization_value(inner, expected_type, fields, functions)
-            }
+            ExprKind::Bracketed(inner) => self.scalar_initialization_value(
+                inner,
+                expected_type,
+                fields,
+                functions,
+                member_pointer_spelling,
+                pointer_parameters,
+            ),
             ExprKind::Call { callee, arguments } if arguments.is_empty() => {
                 let ExprKind::Identifier(name) = &callee.kind else {
                     return false;
@@ -796,11 +1298,10 @@ impl Parser<'_> {
         definition: bool,
         functions: &mut Vec<Function>,
     ) {
-        let initializer_guard = if self.cpp
-            && self.constructor_initializers
-            && definition
-            && (header.parameters_end + 1..body_start).any(|i| self.text(i) == ":")
-        {
+        let initializer_colon = (self.cpp && definition)
+            .then(|| self.initializer_list_colon(header.parameters_end + 1, body_start))
+            .flatten();
+        let initializer_guard = if initializer_colon.is_some() && self.constructor_initializers {
             let index = self.diagnostics.len();
             self.diagnose(header.parameters_end + 1, body_start,
                 "constructor member-initializer CFG is unsupported: complete explicit scalar-member plan required");
@@ -808,8 +1309,11 @@ impl Parser<'_> {
         } else {
             None
         };
-        if self.cdt_problem_declaration(start, body_start)
-            || self.cdt_problem_record_header(start, body_start)
+        if self.cdt_problem_declaration(
+            start,
+            body_start,
+            header.name_start..header.parameters_start - 1,
+        ) || self.cdt_problem_record_header(start, body_start)
             || self.cdt_problem_return_prefix(start, &header)
             || self.cdt_problem_parameters(&header)
             || (self.cdt_failures
@@ -849,6 +1353,12 @@ impl Parser<'_> {
             }
             return;
         }
+        // CDT parses `= default` and `= delete` as function definitions.
+        let defined = definition
+            || self.cpp
+                && (header.parameters_end + 1..body_start).any(|i| {
+                    self.text(i) == "=" && matches!(self.text(i + 1), "default" | "delete")
+                });
         let mut direct_parameters = header.parameters_end + 1;
         while self.cpp && matches!(self.text(direct_parameters), "const" | "volatile") {
             direct_parameters += 1;
@@ -936,7 +1446,7 @@ impl Parser<'_> {
                         .contains(prefix)
                         .then(|| prefix.to_string())
                 });
-            let qualified_special_member = definition
+            let qualified_special_member = defined
                 && header
                     .name
                     .rsplit_once("::")
@@ -977,7 +1487,7 @@ impl Parser<'_> {
             return_type.clone()
         };
         let return_type = if return_type.is_empty() {
-            if !definition
+            if !defined
                 && self.cpp
                 && (return_start..header.name_start).any(|i| self.text(i) == "virtual")
             {
@@ -998,7 +1508,7 @@ impl Parser<'_> {
                 self.prototype_return_display(return_start, base_end, base_end)
                     .unwrap_or_else(|| "ANY".into())
             }
-        } else if definition {
+        } else if defined {
             // returnTypeForIASTFunctionDefinition does not clean its type. A
             // simple specifier keeps CDT's return type string, an elaborated
             // one its signature, and a named one only its simple name: the
@@ -1037,7 +1547,7 @@ impl Parser<'_> {
             )
             .unwrap_or(return_type)
         };
-        let old_variables = self.variables.clone();
+        let variable_scope = self.variables.checkpoint();
         let old_variable_types = self.variable_types.clone();
         let old_variable_closures = self.variable_closures.clone();
         let old_function_full_name = self.function_full_name.clone();
@@ -1045,8 +1555,10 @@ impl Parser<'_> {
         let old_function_member_cv = self.function_member_cv;
         let old_body_context = self.in_function_body;
         self.in_function_body = false;
+        // A lambda in a member initializer is not a K&R declaration.
+        let suffix_end = initializer_colon.unwrap_or(body_start);
         let parameters =
-            if definition && (header.parameters_end + 1..body_start).any(|i| self.text(i) == ";") {
+            if definition && (header.parameters_end + 1..suffix_end).any(|i| self.text(i) == ";") {
                 let mut declared = Vec::new();
                 for (a, b) in self.split_ranges(header.parameters_end + 1, body_start, ";") {
                     if a < b {
@@ -1136,7 +1648,7 @@ impl Parser<'_> {
             && self.cpp
             && (header.name_start..header.parameters_start).any(|i| self.text(i) == "operator")
         {
-            if definition {
+            if defined {
                 operator.to_string()
             } else {
                 format!("operator {operator}")
@@ -1171,7 +1683,7 @@ impl Parser<'_> {
         if extern_c {
             self.extern_c_names.insert(qualified_name.clone());
         }
-        let mut implicit_this = (self.cpp && definition)
+        let mut implicit_this = (self.cpp && defined)
             .then(|| {
                 qualified_name
                     .rsplit_once("::")
@@ -1179,21 +1691,53 @@ impl Parser<'_> {
                     .map(|(owner, _)| owner.replace("::", "."))
             })
             .flatten();
-        let binding_signature = self.cpp.then(|| {
-            let parameter_types = self
+        // The parameters of `S::f(I *)` are looked up in the class or
+        // namespace `S`.
+        let parameter_scope = qualified_name
+            .rsplit_once("::")
+            .filter(|_| header.name.contains("::"))
+            .map_or_else(
+                || self.lexical_scope.clone(),
+                |(owner, _)| owner.to_string(),
+            );
+        // `auto f() -> T` binds as `T`, looked up like the parameters.
+        let trailing_return = (self.cpp && return_binding_type == "auto")
+            .then(|| self.trailing_return(header.parameters_end + 1, body_start))
+            .flatten();
+        let binding_of = |parser: &mut Self| {
+            let outer_scope = std::mem::replace(&mut parser.lexical_scope, parameter_scope.clone());
+            let parameter_types = parser
                 .split_ranges(header.parameters_start, header.parameters_end, ",")
                 .into_iter()
                 .filter(|(a, b)| a < b)
-                .map(|(a, b)| self.binding_parameter_type(a, b))
+                .map(|(a, b)| parser.binding_parameter_type(a, b))
                 .filter(|t| t != "void" && t != "...")
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(
-                "{}({parameter_types})",
-                self.binding_type(&return_binding_type)
-            )
-        });
-        let duplicate_binding = if definition && self.cpp && !header.name.contains("::") {
+            let trailing = trailing_return.map(|(a, b)| parser.binding_parameter_type(a, b));
+            parser.lexical_scope = outer_scope;
+            let returned = trailing.unwrap_or_else(|| parser.binding_type(&return_binding_type));
+            format!("{returned}({parameter_types})")
+        };
+        let binding_signature = self.cpp.then(|| binding_of(self));
+        let explicit_specialization =
+            self.explicit_specialization_head(start) && self.text(header.name_start + 1) == "<";
+        let unmatched_specialization = definition
+            && self.explicit_specialization_head(start)
+            && self.unmatched_specialization(
+                return_start,
+                &header,
+                body_start,
+                binding_signature.as_deref().unwrap_or_default(),
+            );
+        // Different explicit template arguments can have the same function
+        // signature. Keep both written bodies under CDT's exported name.
+        let check_duplicate =
+            defined && self.cpp && !header.name.contains("::") && !explicit_specialization;
+        let duplicate_binding = if check_duplicate {
+            self.distinct_dependent_types.set(true);
+            let identity_signature = binding_of(self);
+            self.distinct_dependent_types.set(false);
             let mut qualifiers = String::new();
             let mut cursor = header.parameters_end + 1;
             while cursor < body_start {
@@ -1212,9 +1756,9 @@ impl Parser<'_> {
                     cursor += 1;
                 }
             }
-            !self.defined_cpp_methods.insert(format!(
-                "{qualified_name}:{}:{qualifiers}",
-                binding_signature.as_deref().unwrap_or_default()
+            !self.defined_cpp_methods.insert((
+                self.class_specialization,
+                format!("{qualified_name}:{identity_signature}:{qualifiers}"),
             ))
         } else {
             false
@@ -1231,7 +1775,17 @@ impl Parser<'_> {
                 .cloned()
                 .unwrap_or_default()
         };
-        let full_name = if duplicate_binding {
+        let full_name = if unmatched_specialization {
+            // CDT has no binding for this definition. Joern keeps it apart
+            // from the primary template under its name as written.
+            format!(
+                "{}:<unresolvedSignature>",
+                (header.name_start..header.parameters_start - 1)
+                    .map(|i| self.text(i))
+                    .collect::<String>()
+                    .replace("::", ".")
+            )
+        } else if duplicate_binding {
             format!("{}:<unresolvedSignature>", header.name.replace("::", "."))
         } else if self.cpp && !extern_c {
             format!(
@@ -1245,6 +1799,19 @@ impl Parser<'_> {
                 .next()
                 .unwrap_or(&qualified_name)
                 .to_string()
+        } else if !self.cpp
+            && !self.cdt_failures
+            && (header.name_start..header.parameters_start - 1)
+                .any(|i| self.text(i) == "::" || (i > header.name_start && self.text(i) == "<"))
+            && !header.name.starts_with("operator")
+        {
+            // Decompiled `A::init`, `B::init` and `F<1>` share leaf names with
+            // each other and with C functions. PyJoern exports one method per
+            // full name, so a bare one would hide the other definitions.
+            (header.name_start..header.parameters_start - 1)
+                .map(|i| self.text(i))
+                .collect::<String>()
+                .replace("::", ".")
         } else if (header.name_start..header.parameters_start - 1).any(|i| self.text(i) == ")") {
             // A C function's outer declarator has no name when only its name
             // is grouped. FullNameProvider falls back to unresolvedNamespace;
@@ -1256,11 +1823,16 @@ impl Parser<'_> {
             name.clone()
         };
         for parameter in &parameters {
-            Rc::make_mut(&mut self.variables).insert(parameter.name.clone());
+            self.variables.insert(&parameter.name);
             Rc::make_mut(&mut self.variable_types)
                 .insert(parameter.name.clone(), parameter.type_name.clone());
         }
-        Rc::make_mut(&mut self.variables).insert(header.name.clone());
+        self.variables.insert(&header.name);
+        // A member body is a complete-class context: CDT resolves fields
+        // declared after it, so `g(field);` stays a call, not a declaration.
+        for (field, _) in &implicit_fields {
+            self.variables.insert(field);
+        }
         self.function_full_name.clone_from(&full_name);
         self.function_fields.clone_from(&implicit_fields);
         let mut suffix = header.parameters_end + 1;
@@ -1278,15 +1850,15 @@ impl Parser<'_> {
         }
         self.function_member_cv = member_cv_qualified;
         if let Some(owner) = &implicit_this {
-            Rc::make_mut(&mut self.variables).insert("this".into());
+            self.variables.insert("this");
             Rc::make_mut(&mut self.variable_types).insert("this".into(), owner.clone());
         }
         if self.constructor_initializers
             && definition
-            && !((header.parameters_end + 1..body_start).any(|i| self.text(i) == ":"))
+            && initializer_colon.is_none()
             && qualified_name.rsplit_once("::").is_some_and(|(owner, _)| {
                 owner.rsplit("::").next() == Some(name.as_str())
-                    && (!self.scalar_constructor_classes.contains(owner)
+                    && (!self.scalar_constructor_classes.contains_key(owner)
                         || !implicit_fields.is_empty())
             })
         {
@@ -1297,20 +1869,34 @@ impl Parser<'_> {
             );
         }
         let constructor_initializers = if definition {
-            if let Some(colon) =
-                (header.parameters_end + 1..body_start).find(|i| self.text(*i) == ":")
-            {
+            if let Some(colon) = initializer_colon {
                 let owner = qualified_name.rsplit_once("::").map(|(owner, _)| owner);
                 let plan = if self.constructor_initializers
-                    && owner.is_some_and(|owner| {
-                        self.scalar_constructor_classes.contains(owner)
-                            && owner.rsplit("::").next() == Some(name.as_str())
-                    }) {
+                    && let Some(owner) =
+                        owner.filter(|owner| owner.rsplit("::").next() == Some(name.as_str()))
+                    && let Some(pointer_members) =
+                        self.scalar_constructor_classes.get(owner).cloned()
+                {
+                    let pointer_parameters = if self.record_depth > 0
+                        && owner == prefix
+                        && self.text(start) != "template"
+                        && !header.name.contains("::")
+                        && !pointer_members.is_empty()
+                    {
+                        self.plain_pointer_parameters(
+                            header.parameters_start,
+                            header.parameters_end,
+                        )
+                    } else {
+                        HashMap::new()
+                    };
                     self.scalar_member_initializers(
                         colon + 1,
                         body_start,
                         &implicit_fields,
                         functions,
+                        &pointer_members,
+                        &pointer_parameters,
                     )
                 } else {
                     None
@@ -1321,11 +1907,18 @@ impl Parser<'_> {
                     }
                     plan
                 } else {
-                    if initializer_guard.is_none() {
+                    // Joern's CFG starts at the body and has no node for a
+                    // member initializer. Only the opt-in profile, whose guard
+                    // diagnostic is still pending here, requires a plan.
+                    if initializer_guard.is_none()
+                        && !matches!(self.text(body_start - 1), ")" | "}" | "...")
+                    {
+                        // This brace is an initializer whose list was not
+                        // recognized, not the constructor's body.
                         self.diagnose(
-                            header.parameters_end + 1,
+                            colon,
                             body_start,
-                            "constructor member-initializer CFG is unsupported",
+                            "constructor body after a braced member initializer is not recognized",
                         );
                     }
                     Vec::new()
@@ -1349,6 +1942,24 @@ impl Parser<'_> {
             })
             .flatten();
         self.asm_problem_recovery = false;
+        let consteval_scope = self.cpp
+            && original_body_end.is_some_and(|end| {
+                self.raw(body_start, end + 1).contains("consteval")
+                    && (body_start + 1..end).any(|at| self.is_consteval_if(at))
+            });
+        let consteval_scope = consteval_scope.then(|| {
+            self.consteval_alias_undo.push(HashMap::new());
+            (self.imports.clone(), self.using_namespaces.len())
+        });
+        let outer_limit = self.limit;
+        // Recovery inside a template body must stop at its closing brace.
+        // Later definitions still belong to the enclosing declaration scope.
+        if self.cpp
+            && self.text(start) == "template"
+            && let Some(close) = original_body_end
+        {
+            self.limit = close + 1;
+        }
         let body = if definition {
             self.statement()
         } else {
@@ -1357,6 +1968,7 @@ impl Parser<'_> {
                 span: self.span(body_start, body_start),
             }
         };
+        self.limit = outer_limit;
         let end = if definition { self.pos } else { body_start + 1 };
         let mut leaked = Vec::new();
         if self.asm_problem_recovery
@@ -1367,7 +1979,13 @@ impl Parser<'_> {
             leaked = self.asm_tail_declarations(end, body_end);
             self.pos = body_end + 1;
         }
-        self.variables = old_variables;
+        if let Some((imports, namespace_count)) = consteval_scope {
+            let aliases = self.consteval_alias_undo.pop().unwrap();
+            self.restore_aliases(aliases);
+            self.imports = imports;
+            self.using_namespaces.truncate(namespace_count);
+        }
+        self.variables.restore(variable_scope);
         self.variable_types = old_variable_types;
         self.variable_closures = old_variable_closures;
         self.function_full_name = old_function_full_name;
@@ -1376,20 +1994,23 @@ impl Parser<'_> {
         self.in_function_body = old_body_context;
         self.current_method = old_method;
         self.lambda_ast_parent = old_ast_parent;
-        Rc::make_mut(&mut self.variables).insert(header.name.clone());
+        self.variables.insert(&header.name);
         for name in leaked {
             self.bind_object(name, prefix);
         }
         // Leading identifiers that CDT skipped are a separate problem node.
-        let mut span = self.span(
-            if recovered_return_type {
-                return_start
-            } else {
-                start
-            },
-            end,
-        );
-        if !definition {
+        let span_start = if recovered_return_type {
+            return_start
+        } else if self.cpp && defined && self.text(start) == "template" {
+            // CDT wraps the definition in template declarations. Joern
+            // builds the method from the enclosed definition.
+            self.template_definition_start(start, header.name_start)
+                .unwrap_or(start)
+        } else {
+            start
+        };
+        let mut span = self.span(span_start, end);
+        if !defined {
             // A declared method takes the position of its declarator, which
             // starts at the pointer operators or group before its name.
             let lower = header.shared.map_or(start, |(_, _, own)| own);
@@ -1418,6 +2039,7 @@ impl Parser<'_> {
             implicit_this,
             extern_c,
             lambda_parent: None,
+            class_specialization: self.class_specialization,
             implicit_fields,
             member_cv_qualified,
             lambda: false,
@@ -1427,9 +2049,40 @@ impl Parser<'_> {
             inherited_closures: Vec::new(),
             parameters,
             constructor_initializers,
+            defaulted: defined && !definition,
             body,
             span,
         });
+    }
+
+    pub(super) fn template_definition_start(
+        &self,
+        mut start: usize,
+        name_start: usize,
+    ) -> Option<usize> {
+        while self.text(start) == "template" {
+            if self.text(start + 1) != "<" {
+                return None;
+            }
+            let mut depth = 1;
+            let mut cursor = start + 2;
+            while cursor < name_start && depth > 0 {
+                match self.text(cursor) {
+                    "(" | "[" | "<:" | "{" | "<%" => cursor = self.matching(cursor, name_start)?,
+                    ")" | "]" | ":>" | "}" | "%>" | ";" => return None,
+                    "<" => depth += 1,
+                    ">" => depth -= 1,
+                    ">>" => depth -= 2,
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            start = cursor;
+        }
+        Some(start)
     }
 
     pub(super) fn collect_global_expressions(&mut self, start: usize, end: usize) {
@@ -1491,7 +2144,7 @@ impl Parser<'_> {
                 });
                 continue;
             }
-            let base_end = self.specifier_end(a, b);
+            let base_end = self.parameter_specifier_end(a, b);
             self.remember_inferred_type(a, base_end);
             let (name_index, suffix) = self.declarator_name(base_end, b);
             let mut name = name_index
@@ -1559,6 +2212,113 @@ impl Parser<'_> {
         result
     }
 
+    /// `name(args)` at `a..b`, after any pointer or reference operators,
+    /// whose argument list cannot be a parameter list.
+    pub(super) fn cpp_direct_initializer(&self, mut a: usize, b: usize) -> bool {
+        while matches!(self.text(a), "*" | "&" | "&&") || qualifier(self.text(a)) {
+            a += 1;
+        }
+        self.tokens
+            .get(a)
+            .is_some_and(|t| t.kind == TokenKind::Identifier)
+            && self.text(a + 1) == "("
+            && self
+                .matching(a + 1, b)
+                .is_some_and(|close| self.cpp_initializer_arguments(a + 2, close))
+    }
+
+    /// Whether a C++ declarator's parenthesized list holds an expression
+    /// that no parameter declaration can spell. One argument that is only a
+    /// type, such as `long long` or `T&`, makes the whole list parameters.
+    pub(super) fn cpp_initializer_arguments(&self, start: usize, end: usize) -> bool {
+        if !self.cpp {
+            return false;
+        }
+        let arguments = self.split_ranges(start, end, ",");
+        !arguments.iter().any(|&(a, b)| {
+            a < b
+                && (matches!(self.text(b - 1), "*" | "&" | "&&")
+                    || (a..b).all(|i| self.type_word(self.text(i)) || qualifier(self.text(i))))
+        }) && arguments
+            .iter()
+            .any(|&(a, b)| a < b && self.cpp_expression_argument(a, b))
+    }
+
+    /// A literal, an expression-only leading token, a known non-type name,
+    /// a call of a non-type, or a top-level operator.
+    pub(super) fn cpp_expression_argument(&self, a: usize, b: usize) -> bool {
+        const OPERATORS: [&str; 14] = [
+            "?", "==", "!=", "<=", ">=", "||", "->", ".", "+", "-", "/", "%", "|", "^",
+        ];
+        let first = self.text(a);
+        if self.tokens[a].kind == TokenKind::Literal
+            || matches!(
+                first,
+                "!" | "~" | "-" | "+" | "*" | "&" | "(" | "this" | "nullptr" | "true" | "false"
+            )
+            || (first == "new" && self.text(a + 1) != "(")
+            || self.lambda_end(a, b).is_some()
+        {
+            return true;
+        }
+        // A subscripted variable hides a type of the same name.
+        if self.tokens[a].kind == TokenKind::Identifier
+            && self.variables.contains(first)
+            && self.text(a + 1) == "["
+        {
+            return true;
+        }
+        if self.tokens[a].kind == TokenKind::Identifier
+            && first != "new"
+            && !self.type_word(first)
+            && !qualifier(first)
+            && !self.explicit_types.contains(first)
+            && !self.types.contains(first)
+            && (self.variables.contains(first)
+                || self.function_fields.iter().any(|(name, _)| name == first)
+                || self.object_bindings.contains(first)
+                || self.function_returns.contains_key(first)
+                // `f()` calls a function unless `f` names a type. The group
+                // of `T (*f)(int)` or `T (&a)[3]` is a declarator instead.
+                || (self.text(a + 1) == "("
+                    && self.resolve_class_name(first).is_none()
+                    && !(matches!(self.text(a + 2), "*" | "&" | "&&")
+                        && self
+                            .matching(a + 1, b)
+                            .is_some_and(|close| matches!(self.text(close + 1), "(" | "[")))))
+        {
+            return true;
+        }
+        let mut depth = 0usize;
+        for i in a..b {
+            match self.text(i) {
+                "(" | "[" | "{" | "<" => depth += 1,
+                ")" | "]" | "}" | ">" => depth = depth.saturating_sub(1),
+                ">>" => depth = depth.saturating_sub(2),
+                _ if depth > 0 => {}
+                // The operators of a default argument follow a declaration.
+                "=" => return false,
+                // `T&& x` declares a reference.
+                "&&" => {
+                    if i + 1 < b
+                        && (self.tokens[i + 1].kind == TokenKind::Literal
+                            || self.text(i + 1) == "!"
+                            || self.variables.contains(self.text(i + 1)))
+                    {
+                        return true;
+                    }
+                }
+                operator => {
+                    let operator = alternative_operator(operator);
+                    if operator == "&&" || OPERATORS.contains(&operator) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(super) fn declarations_range(&mut self, start: usize, end: usize) -> Vec<Declaration> {
         if start == end {
             return Vec::new();
@@ -1566,7 +2326,7 @@ impl Parser<'_> {
         if self.declaration_shape_problem(start, end) {
             return Vec::new();
         }
-        let base_end = self.specifier_end(start, end);
+        let base_end = self.declaration_specifier_end(start, end);
         let is_typedef = (start..base_end).any(|i| self.text(i) == "typedef");
         let (_, first_suffix) = self.declarator_name(base_end, end);
         // An ambiguous grouped object declaration does not establish a type
@@ -1579,7 +2339,12 @@ impl Parser<'_> {
             && let Some(&(a, b)) = ranges.first()
         {
             let (name, suffix) = self.declarator_name(a, b);
-            let header = self.function_header(a, b);
+            // `S s(c ? x : y);` cannot declare a function: CDT reads an
+            // object with a direct initializer when an argument is no
+            // parameter declaration.
+            let header = self
+                .function_header(a, b)
+                .filter(|_| !self.cpp_direct_initializer(a, b));
             let function_pointer = self.text(a) == "("
                 && self.text(suffix) == "("
                 && (a..suffix).any(|i| matches!(self.text(i), "*" | "&" | "&&"));
@@ -1604,7 +2369,7 @@ impl Parser<'_> {
                 if let Some(name) = name {
                     let type_name = self.declarator_type(start, base_end, Some(name), b);
                     let name = self.text(name).to_string();
-                    Rc::make_mut(&mut self.variables).insert(name.clone());
+                    self.variables.insert(&name);
                     Rc::make_mut(&mut self.variable_types).insert(name.clone(), type_name.clone());
                     return vec![Declaration {
                         name,
@@ -1666,7 +2431,10 @@ impl Parser<'_> {
                     "(" => {
                         let close = self.matching(i, b).unwrap_or(b.saturating_sub(1));
                         // C++ direct initialization; a pointer declarator's suffix is a type.
-                        if self.cpp && a == name_index && self.function_header(a, b).is_none() {
+                        if self.cpp
+                            && ((a == name_index && self.function_header(a, b).is_none())
+                                || self.cpp_direct_initializer(a, b))
+                        {
                             initializer_start = Some(i + 1);
                         }
                         i = close + 1;
@@ -1695,7 +2463,7 @@ impl Parser<'_> {
             });
             let type_name = self.declarator_type(start, base_end, Some(name_index), b);
             if !is_typedef {
-                Rc::make_mut(&mut self.variables).insert(name.clone());
+                self.variables.insert(&name);
                 Rc::make_mut(&mut self.variable_types).insert(name.clone(), type_name.clone());
                 if let Some(closure) = initializer
                     .as_ref()
@@ -1971,7 +2739,8 @@ impl Parser<'_> {
         {
             return false;
         }
-        if self.cpp && matches!(t, "new" | "delete" | "noexcept") {
+        if self.cpp && (matches!(t, "new" | "delete" | "noexcept") || self.global_allocation(start))
+        {
             return false;
         }
         if (self.cpp || t != "[")
@@ -1982,11 +2751,49 @@ impl Parser<'_> {
         if t == "__extension__" {
             return self.looks_declaration(start + 1, end);
         }
-        if self.cpp {
-            let base_end = self.specifier_end(start, end);
-            if self.text(base_end) == "(" && self.matching(base_end, end) == Some(base_end + 1) {
-                return false;
-            }
+        let cpp_specifier_end = self.cpp.then(|| self.declaration_specifier_end(start, end));
+        if let Some(base_end) = cpp_specifier_end
+            && self.text(base_end) == "("
+            && self.matching(base_end, end) == Some(base_end + 1)
+        {
+            return false;
+        }
+        if self.cpp
+            && start < end
+            && self.tokens[start].kind == TokenKind::Identifier
+            && self.text(start + 1) == "("
+            && self
+                .matching(start + 1, end)
+                .is_some_and(|close| matches!(self.text(close + 1), "." | "->"))
+        {
+            // No declarator is followed by member access: `T(x).f()` uses a
+            // temporary or a call result.
+            return false;
+        }
+        // `Trait<T>::value && use(x);` cannot declare a reference without an
+        // initializer, and `::flag * n;` with a bound `n` is a product.
+        if let Some(i) = cpp_specifier_end
+            && self.in_function_body
+            && i > start + 1
+            && i < end
+            && self.text(i - 2) == "::"
+            && (t == "::"
+                || (self.tokens[start].kind == TokenKind::Identifier
+                    && !self.type_word(t)
+                    && !qualifier(t)
+                    && !matches!(
+                        t,
+                        "struct" | "class" | "union" | "enum" | "typename" | "using"
+                    )))
+            && matches!(self.text(i), "*" | "&" | "&&")
+            && let (name, after) = self.declarator_name(i, end)
+            && !matches!(self.text(after), "=" | "{")
+            && (self.text(i) == "&&"
+                || (i > self.specifier_end(start, end)
+                    && name.is_some_and(|name| self.variables.contains(self.text(name)))
+                    && !self.explicit_types.contains(self.text(i - 1))))
+        {
+            return false;
         }
         if start < end
             && self.tokens[start].kind == TokenKind::Identifier
@@ -2036,10 +2843,21 @@ impl Parser<'_> {
             // than grouped object declarators, including after named locals.
             return false;
         }
-        if self.cpp {
-            let after = self
-                .cpp_expression_name_end(start, end, false)
-                .unwrap_or(start + 1);
+        if self.cpp
+            && let Some(after) = self.cpp_expression_name_end(start, end, false)
+        {
+            // A shift after the expression name cannot start a declarator.
+            // Apply this before consulting inferred type spellings, which may
+            // also name a namespace qualifier or a shadowed ordinary object.
+            if after < end && matches!(self.text(after), "<<" | ">>") {
+                return false;
+            }
+            if self.text(after) == "{"
+                && after < end
+                && self.braced_type_spelling(&self.raw(start, after))
+            {
+                return false;
+            }
             if after > start + 1
                 && matches!(
                     self.text(after),
@@ -2119,14 +2937,17 @@ impl Parser<'_> {
         {
             return true;
         }
-        if start < end && self.tokens[start].kind == TokenKind::Identifier {
-            let mut i = start + 1;
-            while i + 1 < end && self.text(i) == "::" {
-                i += 2;
-            }
-            if self.cpp && self.text(i) == "<" {
-                i = self.angle_close(i, end).map_or(i, |n| n + 1);
-            }
+        if start < end
+            && (self.tokens[start].kind == TokenKind::Identifier
+                || (self.cpp && self.in_function_body && t == "::"))
+        {
+            let i = cpp_specifier_end.unwrap_or_else(|| {
+                let mut i = start + 1;
+                while i + 1 < end && self.text(i) == "::" {
+                    i += 2;
+                }
+                i
+            });
             let mut pointer = i + 1;
             while let Some(after) = self.skip_attribute(pointer, end) {
                 pointer = after;

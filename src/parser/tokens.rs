@@ -80,36 +80,10 @@ impl Parser<'_> {
     }
 
     pub(super) fn matching(&self, start: usize, limit: usize) -> Option<usize> {
-        let close = match self.text(start) {
-            "(" => ")",
-            "[" | "<:" => "]",
-            "{" | "<%" => "}",
-            _ => return None,
-        };
-        let mut stack = vec![close];
-        for i in start + 1..limit {
-            match self.text(i) {
-                "(" => stack.push(")"),
-                "[" | "<:" => stack.push("]"),
-                "{" | "<%" => stack.push("}"),
-                ")" | "]" | "}" | ":>" | "%>" => {
-                    let t = match self.text(i) {
-                        ":>" => "]",
-                        "%>" => "}",
-                        other => other,
-                    };
-                    if stack.last() != Some(&t) {
-                        return None;
-                    }
-                    stack.pop();
-                    if stack.is_empty() {
-                        return Some(i);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
+        self.delimiter_ends
+            .get(start)
+            .copied()
+            .filter(|&end| end < limit)
     }
 
     pub(super) fn angle_close(&self, start: usize, end: usize) -> Option<usize> {
@@ -147,7 +121,7 @@ impl Parser<'_> {
                         && !self.variable_types.contains_key(self.text(i - 1))))
                 && (self.types.contains(self.text(i - 1))
                     || self.text(i - 1) == "template"
-                    || (i >= 2 && self.text(i - 2) == "::"))
+                    || (i >= 2 && matches!(self.text(i - 2), "::" | "template")))
             {
                 i = self.angle_close(i, end).map_or(i + 1, |n| n + 1);
             } else if self.text(i) == separator {

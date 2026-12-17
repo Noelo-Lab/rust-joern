@@ -224,6 +224,7 @@ pub(super) fn infer_return_types(
         }
         StmtKind::While { body, .. }
         | StmtKind::DoWhile { body, .. }
+        | StmtKind::ConstevalIf(Some(body))
         | StmtKind::Switch { body, .. }
         | StmtKind::For { body, .. }
         | StmtKind::RangeFor { body, .. }
@@ -245,13 +246,13 @@ pub(super) fn infer_return_types(
                 returns,
             );
             for catch in catches {
-                infer_return_types(
-                    catch,
-                    &mut types.clone(),
-                    &mut closures.clone(),
-                    functions,
-                    returns,
-                );
+                let mut types = types.clone();
+                let mut closures = closures.clone();
+                if let Some(parameter) = &catch.parameter {
+                    types.insert(parameter.name.clone(), parameter.type_name.clone());
+                    closures.remove(&parameter.name);
+                }
+                infer_return_types(&catch.body, &mut types, &mut closures, functions, returns);
             }
         }
         _ => (),
@@ -546,6 +547,7 @@ pub(super) fn generated_statement(statement: &mut Stmt, source: &str, span: &Spa
             condition,
             consequence,
             alternative,
+            ..
         } => {
             generated_expression(condition, source, span);
             generated_statement(consequence, source, span);
@@ -591,11 +593,16 @@ pub(super) fn generated_statement(statement: &mut Stmt, source: &str, span: &Spa
                 generated_expression(expression, source, span);
             }
         }
-        StmtKind::Label { statement, .. } => generated_statement(statement, source, span),
+        StmtKind::Label { statement, .. } | StmtKind::ConstevalIf(Some(statement)) => {
+            generated_statement(statement, source, span)
+        }
         StmtKind::Try { body, catches } => {
             generated_statement(body, source, span);
-            for statement in catches {
-                generated_statement(statement, source, span);
+            for catch in catches {
+                if let Some(parameter) = &mut catch.parameter {
+                    parameter.span = span.clone();
+                }
+                generated_statement(&mut catch.body, source, span);
             }
         }
         StmtKind::Unknown(expressions) => {
@@ -998,4 +1005,19 @@ pub(super) fn alternative_operator(op: &str) -> &str {
         "not_eq" => "!=",
         other => other,
     }
+}
+
+/// End of a declared type's base: the first pointer, reference, array or
+/// function declarator outside template arguments.
+pub(super) fn declarator_split(raw: &str) -> usize {
+    let mut depth = 0usize;
+    for (index, c) in raw.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            '*' | '&' | '[' | '(' if depth == 0 => return index,
+            _ => {}
+        }
+    }
+    raw.len()
 }

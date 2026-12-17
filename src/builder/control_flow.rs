@@ -178,11 +178,7 @@ impl Builder<'_> {
         if self.joern_loop_conditions {
             return false;
         }
-        match &condition.kind {
-            ExprKind::Identifier(value) => value == "true",
-            ExprKind::Literal(value) => value == "true" || integer_truth(value) == Some(true),
-            _ => false,
-        }
+        literal_truth(condition) == Some(true)
     }
 
     /// Joern 4.0.150 selects FOR children by `order`, rather than CONDITION
@@ -261,5 +257,23 @@ impl Builder<'_> {
         let flow = self.statement(statement, block, false);
         self.scopes.pop();
         flow
+    }
+
+    pub(super) fn if_branch(
+        &mut self,
+        statement: &Stmt,
+        parent: NodeId,
+        discarded: bool,
+    ) -> Fragment {
+        let diagnostic_count = self.diagnostics.len();
+        let flow = self.branch(statement, parent);
+        if discarded {
+            // The parsed subtree remains in the CPG. Its unresolved executable
+            // effects and labels cannot participate in this method's CFG.
+            self.diagnostics.truncate(diagnostic_count);
+            Fragment::default()
+        } else {
+            flow
+        }
     }
 }

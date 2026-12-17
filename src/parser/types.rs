@@ -13,7 +13,11 @@ impl Parser<'_> {
 
     pub(super) fn return_specifier_start(&self, start: usize, name_start: usize) -> (usize, bool) {
         let mut cursor = start;
-        if self.text(cursor) == "template"
+        if self.cpp {
+            cursor = self
+                .after_template_heads(start, name_start)
+                .unwrap_or(start);
+        } else if self.text(cursor) == "template"
             && self.text(cursor + 1) == "<"
             && let Some(close) = self.angle_close(cursor + 1, name_start)
         {
@@ -77,8 +81,25 @@ impl Parser<'_> {
                     .get(i + 1)
                     .is_some_and(|t| t.kind == TokenKind::Identifier)
             {
-                self.types.insert(self.text(i + 1).to_string());
-                self.explicit_types.insert(self.text(i + 1).to_string());
+                let name = self.text(i + 1).to_string();
+                if i + 2 == end
+                    && self.text(end) == ";"
+                    && self.text(i) != "enum"
+                    && !self.in_function_body
+                    && !(start..i).any(|i| self.text(i) == "friend")
+                {
+                    self.declared_classes
+                        .insert(if self.lexical_scope.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}::{name}", self.lexical_scope)
+                        });
+                }
+                if !self.consteval_alias_undo.is_empty() {
+                    self.remember_class_alias(&name);
+                }
+                self.types.insert(name.clone());
+                self.explicit_types.insert(name);
             }
         }
         if self.text(start) == "using" && self.text(start + 2) == "=" {
@@ -128,7 +149,7 @@ impl Parser<'_> {
         if self.text(start) == "..." {
             return "...".into();
         }
-        let base_end = self.specifier_end(start, end);
+        let base_end = self.parameter_specifier_end(start, end);
         let (name, suffix) = self.declarator_name(base_end, end);
         let mut group = base_end;
         while group < end
@@ -192,28 +213,79 @@ impl Parser<'_> {
     }
 
     pub(super) fn binding_type(&self, raw_type: &str) -> String {
+        self.binding_type_within(raw_type, &[])
+    }
+
+    /// `enclosing` lists the aliases whose template arguments contain this
+    /// type. `typedef V<A> A;` names an outer `A`, so it must not expand again.
+    pub(super) fn binding_type_within(&self, raw_type: &str, enclosing: &[String]) -> String {
+        if enclosing.len() > 16 {
+            return "ANY".into();
+        }
+        let mut expanded = enclosing.to_vec();
         let mut raw = raw_type.trim().to_string();
         for _ in 0..16 {
-            let split = raw.find(['*', '&', '[', '(']).unwrap_or(raw.len());
+            let split = declarator_split(&raw);
             let base = raw[..split].trim();
+            if enclosing.iter().any(|name| name == base) {
+                break;
+            }
             let Some(alias) = self.type_aliases.get(base) else {
                 break;
             };
+            expanded.push(base.to_string());
             let replaced = format!("{alias}{}", &raw[split..]);
             if replaced == raw {
                 break;
             }
             raw = replaced;
         }
-        let split = raw.find(['*', '&', '[', '(']).unwrap_or(raw.len());
+        let split = declarator_split(&raw);
         let mut base = raw[..split].trim().to_string();
         for keyword in ["struct ", "class ", "union ", "enum ", "const "] {
             if let Some(rest) = base.strip_prefix(keyword) {
                 base = rest.to_string();
             }
         }
-        let class_type = self.cpp.then(|| self.resolve_class_name(&base)).flatten();
-        if let Some(qualified) = &class_type {
+        let dependent_any = !self.distinct_dependent_types.get();
+        let mut template_id = false;
+        if self.cpp
+            && dependent_any
+            && let Some(open) = base.find('<')
+        {
+            // CDT types a template-id with a dependent or unknown argument as
+            // a problem, which Joern exports as `ANY`. Otherwise it prints the
+            // resolved arguments without spaces.
+            let name = base[..open].trim();
+            let known_name = name.contains("::")
+                || self.resolve_class_type(name).is_some()
+                || self.explicit_types.contains(name);
+            let Some((arguments, rest)) = known_name
+                .then(|| self.template_arguments(&base[open..], &expanded))
+                .flatten()
+            else {
+                return "ANY".into();
+            };
+            let name = self.resolve_class_type(name).unwrap_or_else(|| name.into());
+            base = format!("{name}<{arguments}>{rest}");
+            template_id = true;
+        }
+        let class_type = (self.cpp && !template_id)
+            .then(|| self.resolve_class_type(&base))
+            .flatten();
+        if let Some(qualified) = &class_type
+            && dependent_any
+            && self.template_classes.contains(qualified)
+        {
+            // A class template's own name is its dependent injected type.
+            return "ANY".into();
+        }
+        if let Some((specialized, spelling)) = &self.specialized_class
+            && class_type.as_ref() == Some(specialized)
+        {
+            base.clone_from(spelling);
+            template_id = true;
+        } else if let Some(qualified) = &class_type {
             base.clone_from(qualified);
         }
         base = match base.as_str() {
@@ -227,7 +299,8 @@ impl Parser<'_> {
             "unsigned long long" => "unsigned long long int".into(),
             _ => base,
         };
-        if !base.split_whitespace().all(|word| self.type_word(word))
+        if !template_id
+            && !base.split_whitespace().all(|word| self.type_word(word))
             && !self.explicit_types.contains(&base)
             && !self.class_scopes.contains(&base)
             && !base.contains("::")
@@ -248,6 +321,57 @@ impl Parser<'_> {
             result = format!("{base} {}", raw[split..].trim());
         }
         result.replace("::", ".")
+    }
+
+    /// The binding spellings of the arguments in the template argument list
+    /// that `list` starts with, and the text after it; `None` when an
+    /// argument is dependent or unknown. Literal arguments keep their spelling.
+    pub(super) fn template_arguments<'s>(
+        &self,
+        list: &'s str,
+        enclosing: &[String],
+    ) -> Option<(String, &'s str)> {
+        let mut depth = 0usize;
+        let mut argument = String::new();
+        let mut arguments = Vec::new();
+        let mut rest = "";
+        for (index, c) in list.char_indices() {
+            match c {
+                '<' | '(' | '[' => {
+                    if depth > 0 {
+                        argument.push(c);
+                    }
+                    depth += 1;
+                }
+                '>' | ')' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        arguments.push(std::mem::take(&mut argument));
+                        rest = &list[index + 1..];
+                        break;
+                    }
+                    argument.push(c);
+                }
+                ',' if depth == 1 => arguments.push(std::mem::take(&mut argument)),
+                _ if depth > 0 => argument.push(c),
+                _ => {}
+            }
+        }
+        let arguments = arguments
+            .iter()
+            .map(|argument| {
+                let argument = argument.trim();
+                let argument = argument.strip_prefix("typename ").unwrap_or(argument);
+                if argument.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+                    || matches!(argument, "true" | "false")
+                {
+                    return Some(argument.replace(' ', ""));
+                }
+                let binding = self.binding_type_within(argument, enclosing);
+                (!argument.is_empty() && binding != "ANY").then(|| binding.replace(' ', ""))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((arguments.join(","), rest))
     }
 
     pub(super) fn specifier_end(&self, start: usize, end: usize) -> usize {
@@ -306,6 +430,11 @@ impl Parser<'_> {
             if !has_type && (self.tokens[i].kind == TokenKind::Identifier || t == "::") {
                 has_type = true;
                 i += 1;
+                // Leading :: qualifies the first type component itself.
+                if self.cpp && t == "::" && i < end && self.tokens[i].kind == TokenKind::Identifier
+                {
+                    i += 1;
+                }
                 while i + 1 < end && self.text(i) == "::" {
                     i += 2;
                 }
@@ -317,6 +446,49 @@ impl Parser<'_> {
             break;
         }
         i
+    }
+
+    /// `specifier_end` stops after the first template-id, but a parameter
+    /// like `map<K, V>::iterator it` names a member type through it, and
+    /// `it` is the declarator.
+    pub(super) fn parameter_specifier_end(&self, start: usize, end: usize) -> usize {
+        let mut i = self.specifier_end(start, end);
+        if !self.cpp || i == start || !matches!(self.text(i - 1), ">" | ">>") {
+            return i;
+        }
+        while i + 1 < end
+            && self.text(i) == "::"
+            && self.tokens[i + 1].kind == TokenKind::Identifier
+        {
+            i += 2;
+            if self.text(i) == "<" {
+                i = self.angle_close(i, end).map_or(i, |close| close + 1);
+            }
+        }
+        i
+    }
+
+    pub(super) fn declaration_specifier_end(&self, start: usize, end: usize) -> usize {
+        let base_end = self.specifier_end(start, end);
+        if !self.cpp || !self.in_function_body || base_end == start || base_end >= end {
+            return base_end;
+        }
+        // The ordinary specifier scan stops after the first template-id.
+        // Finish its qualified suffix only in declarations, where a name
+        // like Box<int>::value cannot be mistaken for a cast type.
+        let suffix_start = match (self.text(base_end - 1), self.text(base_end)) {
+            (">" | ">>", "::") => base_end,
+            ("::", _) => base_end - 1,
+            _ => return base_end,
+        };
+        let Some(name) = self.cpp_name(suffix_start, end, false, true) else {
+            return base_end;
+        };
+        let mut cursor = name.end;
+        while cursor < end && qualifier(self.text(cursor)) {
+            cursor += 1;
+        }
+        cursor
     }
 
     pub(super) fn declarator_name(&self, start: usize, end: usize) -> (Option<usize>, usize) {
@@ -365,7 +537,9 @@ impl Parser<'_> {
     /// `ASTStringUtil.getSignatureString` of an elaborated type specifier
     /// such as `const struct S`, which is Joern's return type for a definition.
     pub(super) fn elaborated_return_display(&self, start: usize, end: usize) -> Option<String> {
-        let start = if self.text(start) == "template" && self.text(start + 1) == "<" {
+        let start = if self.cpp {
+            self.after_template_heads(start, end).unwrap_or(start)
+        } else if self.text(start) == "template" && self.text(start + 1) == "<" {
             self.angle_close(start + 1, end)? + 1
         } else {
             start
@@ -784,6 +958,8 @@ impl Parser<'_> {
         let known = self.type_word(first)
             || qualifier(first)
             || self.types.contains(first)
+            // `ns::T` names a type here whether or not `ns` is known.
+            || (self.cpp && self.text(start + 1) == "::")
             || matches!(
                 first,
                 "struct" | "union" | "enum" | "class" | "typeof" | "__typeof__" | "decltype"
@@ -914,7 +1090,16 @@ impl Parser<'_> {
                     "struct" | "class" | "union" | "enum" | "typeof" | "__typeof__" | "decltype"
                 )
             {
-                self.types.insert(self.text(i).to_string());
+                // In `ns::T x`, `ns` names a scope, not a type: as a type it
+                // would turn a later `ns::object << value;` into a declaration.
+                if self.cpp && self.text(i + 1) == "::" {
+                    break;
+                }
+                let name = self.text(i).to_string();
+                if !self.consteval_alias_undo.is_empty() {
+                    self.remember_class_alias(&name);
+                }
+                self.types.insert(name);
                 break;
             }
             i += 1;

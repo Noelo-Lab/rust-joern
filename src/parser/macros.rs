@@ -88,7 +88,7 @@ impl Parser<'_> {
                         })
                         .collect();
                     let name = self.text(start).to_string();
-                    Rc::make_mut(&mut self.variables).insert(name.clone());
+                    self.variables.insert(&name);
                     self.function_declarations.push(Function {
                         full_name: name.clone(),
                         name,
@@ -98,11 +98,13 @@ impl Parser<'_> {
                         extern_c: false,
                         implicit_this: None,
                         lambda_parent: None,
+                        class_specialization: None,
                         implicit_fields: Vec::new(),
                         member_cv_qualified: false,
                         lambda: false,
                         is_static: false,
                         is_virtual: false,
+                        defaulted: false,
                         inherited_bindings: Vec::new(),
                         inherited_closures: Vec::new(),
                         parameters,
@@ -167,10 +169,15 @@ impl Parser<'_> {
         }
         let old_limit = self.limit;
         self.limit = tokens.len();
+        let previous_ends = std::mem::replace(
+            &mut self.delimiter_ends,
+            delimiter_ends(self.source, &tokens),
+        );
         let previous_tokens = std::mem::replace(&mut self.tokens, tokens);
         self.pos = 0;
         let statement = self.statement();
         self.tokens = previous_tokens;
+        self.delimiter_ends = previous_ends;
         self.limit = old_limit;
         self.pos = after;
         statement
@@ -218,23 +225,32 @@ impl Parser<'_> {
         let limit = tokens.len();
         let mut parser = Parser {
             source: replacement,
+            delimiter_ends: delimiter_ends(replacement, &tokens),
             tokens,
             pos: 0,
             limit,
             cpp: self.cpp,
             cdt_failures: self.cdt_failures,
+            joern_cpp_control_flow: self.joern_cpp_control_flow,
+            consteval_alias_undo: Vec::new(),
             diagnostics,
             types: self.types.clone(),
             explicit_types: self.explicit_types.clone(),
             supplied_type_names: self.supplied_type_names.clone(),
             type_aliases: self.type_aliases.clone(),
             class_alias_undo: Vec::new(),
-            variables: self.variables.clone(),
+            variables: self.variables.fork(),
             imports: self.imports.clone(),
             extern_c: self.extern_c,
             extern_c_names: self.extern_c_names.clone(),
             class_scopes: self.class_scopes.clone(),
+            primary_class_templates: self.primary_class_templates.clone(),
+            declared_classes: self.declared_classes.clone(),
+            template_classes: self.template_classes.clone(),
+            specialized_class: self.specialized_class.clone(),
+            distinct_dependent_types: Cell::new(false),
             asm_problem_recovery: false,
+            compound_item: false,
             in_function_body: self.in_function_body,
             function_declarations: Vec::new(),
             variable_types: self.variable_types.clone(),
@@ -260,6 +276,7 @@ impl Parser<'_> {
             current_method: self.current_method.clone(),
             lambda_counter: self.lambda_counter,
             defined_cpp_methods: self.defined_cpp_methods.clone(),
+            class_specialization: self.class_specialization,
             lambda_ast_parent: self.lambda_ast_parent.clone(),
             retained_macro_invocations: Vec::new(),
             retained_macro_call_ends: HashSet::new(),

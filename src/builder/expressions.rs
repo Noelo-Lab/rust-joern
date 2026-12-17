@@ -10,6 +10,12 @@ impl Builder<'_> {
             column: span.column,
             severity: "error".into(),
             message: message.into(),
+            span: self
+                .diagnostic_spans
+                .then_some(crate::graph::DiagnosticSpan {
+                    start_byte: span.start,
+                    end_byte: span.end,
+                }),
         });
     }
 
@@ -42,6 +48,7 @@ impl Builder<'_> {
                     && self.binding(name).is_none()
                     && !self.inherited_bindings.contains_key(name)
                     && self.implicit_fields.contains_key(name)
+                    && !self.is_for_initializer_name(name)
                     && self.implicit_field_scope_matches() =>
             {
                 let id = self.node(
@@ -624,6 +631,12 @@ impl Builder<'_> {
         }
     }
 
+    pub(super) fn specialization_for_lookup(&self, key: &str) -> Option<usize> {
+        key.rsplit_once('.')
+            .filter(|(owner, _)| *owner == self.method_scope)
+            .and(self.class_specialization)
+    }
+
     pub(super) fn resolve_call(&self, callee: &Expr, arguments: &[Expr]) -> Option<&Function> {
         let mut keys = Vec::new();
         match &callee.kind {
@@ -651,10 +664,12 @@ impl Builder<'_> {
             let Some(methods) = self.methods.get(&key) else {
                 continue;
             };
+            let specialization = self.specialization_for_lookup(&key);
             let mut identities = HashSet::new();
             let candidates: Vec<_> = methods
                 .iter()
                 .copied()
+                .filter(|method| method.class_specialization == specialization)
                 .filter(|method| {
                     let variadic = method.parameters.last().is_some_and(|p| {
                         p.type_name == "..." || self.code(&p.span).trim() == "..."

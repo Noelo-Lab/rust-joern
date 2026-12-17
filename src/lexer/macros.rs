@@ -495,3 +495,33 @@ pub(super) fn retained_macro_invocation(
         },
     })
 }
+
+/// End of an inline `__pragma(...)`. Like a `#pragma` line, no directive it
+/// can name adds runtime syntax. A brace or runaway nesting means that its
+/// list is unterminated.
+pub(super) fn msvc_pragma_end(bytes: &[u8], after_name: usize) -> Option<usize> {
+    let mut at = skip_trivia(bytes, after_name);
+    if bytes.get(at) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    loop {
+        match *bytes.get(at)? {
+            b'(' if depth < 64 => depth += 1,
+            b')' if depth == 1 => return Some(at + 1),
+            b')' => depth -= 1,
+            b'(' | b'{' | b'}' => return None,
+            b'"' => {
+                at += 1;
+                while *bytes.get(at)? != b'"' {
+                    if bytes[at] == b'\n' {
+                        return None;
+                    }
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+            }
+            _ => (),
+        }
+        at = skip_trivia(bytes, at + 1);
+    }
+}

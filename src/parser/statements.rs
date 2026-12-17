@@ -24,6 +24,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn statement(&mut self) -> Stmt {
+        let compound_item = std::mem::replace(&mut self.compound_item, false);
         let start = self.pos;
         let empty_initializer = self.text(start + 2) == "=" && self.text(start + 3) == ";";
         if !self.cpp
@@ -81,12 +82,13 @@ impl Parser<'_> {
         let kind = match self.peek() {
             "{" | "<%" => {
                 self.pos += 1;
-                let old_variables = self.variables.clone();
+                let variable_scope = self.variables.checkpoint();
                 let old_variable_types = self.variable_types.clone();
                 let old_variable_closures = self.variable_closures.clone();
                 let mut statements = Vec::new();
                 while self.pos < self.limit && !matches!(self.peek(), "}" | "%>") {
                     let before = self.pos;
+                    self.compound_item = true;
                     statements.push(self.statement());
                     if self.pos == before {
                         self.diagnose(before, before + 1, "cannot recover statement");
@@ -96,7 +98,7 @@ impl Parser<'_> {
                 if !self.eat("}") && self.pos < self.limit {
                     self.expect("%>");
                 }
-                self.variables = old_variables;
+                self.variables.restore(variable_scope);
                 self.variable_types = old_variable_types;
                 self.variable_closures = old_variable_closures;
                 StmtKind::Block(statements)
@@ -120,9 +122,12 @@ impl Parser<'_> {
                 }
                 return self.statement();
             }
+            "if" if self.cpp && self.is_consteval_if(start) => {
+                return self.consteval_if_statement(start);
+            }
             "if" => {
                 self.pos += 1;
-                self.eat("constexpr");
+                let is_constexpr = self.eat("constexpr") && self.cpp;
                 if !self.at("(") {
                     // CDT recovers a missing if-condition across the next
                     // complete statement, without turning it into a condition.
@@ -194,6 +199,7 @@ impl Parser<'_> {
                     StmtKind::Problem
                 } else {
                     StmtKind::If {
+                        is_constexpr,
                         condition,
                         consequence,
                         alternative,
@@ -452,12 +458,51 @@ impl Parser<'_> {
                 let body = Box::new(self.statement());
                 let mut catches = Vec::new();
                 while self.eat("catch") {
-                    if self.at("(") {
-                        self.pos = self
-                            .matching(self.pos, self.limit)
-                            .map_or(self.pos + 1, |n| n + 1);
-                    }
-                    catches.push(self.statement());
+                    let parameter = if self.at("(") {
+                        let start = self.pos + 1;
+                        if let Some(end) = self.matching(self.pos, self.limit) {
+                            self.pos = end + 1;
+                            if matches!(self.peek(), "{" | "<%") && self.text(start) != "..." {
+                                let mut parameters = self.parameters(start, end);
+                                if parameters.len() == 1 {
+                                    parameters
+                                        .pop()
+                                        .filter(|parameter| !parameter.name.is_empty())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            self.pos = start;
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let catch_body = if let Some(parameter) = &parameter {
+                        let variable_scope = self.variables.checkpoint();
+                        let types = self.variable_types.clone();
+                        let closures = self.variable_closures.clone();
+                        self.variables.insert(&parameter.name);
+                        Rc::make_mut(&mut self.variable_types)
+                            .insert(parameter.name.clone(), parameter.type_name.clone());
+                        if self.variable_closures.contains_key(&parameter.name) {
+                            Rc::make_mut(&mut self.variable_closures).remove(&parameter.name);
+                        }
+                        let body = self.statement();
+                        self.variables.restore(variable_scope);
+                        self.variable_types = types;
+                        self.variable_closures = closures;
+                        body
+                    } else {
+                        self.statement()
+                    };
+                    catches.push(CatchHandler {
+                        parameter,
+                        body: catch_body,
+                    });
                 }
                 StmtKind::Try { body, catches }
             }
@@ -514,6 +559,31 @@ impl Parser<'_> {
                 })
             }
             "" => StmtKind::Empty,
+            _ if !self.cpp
+                && compound_item
+                && self.tokens[self.pos].kind == TokenKind::Identifier
+                && self.text(self.pos + 1) == "::"
+                && !matches!(self.text(self.pos + 2), "}" | "%>" | "") =>
+            {
+                // CDT's C scanner reads `::` as two colons: `ns::f(x);` is the
+                // label `ns`, whose statement CDT cannot parse. Joern emits
+                // no node for it, but a loop around it still closes.
+                let name = self.peek().to_string();
+                let end = self.statement_end(self.pos);
+                let span = self.span(self.pos, end);
+                self.pos = end;
+                if !matches!(self.peek(), "}" | "%>") {
+                    // As for other C problems, a closing brace ends it.
+                    self.finish_statement(start);
+                }
+                StmtKind::Label {
+                    name,
+                    statement: Box::new(Stmt {
+                        kind: StmtKind::Problem,
+                        span,
+                    }),
+                }
+            }
             _ if self.tokens[self.pos].kind == TokenKind::Identifier
                 && self.text(self.pos + 1) == ":" =>
             {
@@ -747,9 +817,48 @@ impl Parser<'_> {
                     }
                     self.finish_statement(start);
                     StmtKind::Problem
+                } else if let Some((open, close)) =
+                    self.cdt_unknown_template_comparison(self.pos, end)
+                {
+                    // CDT cannot bind `N<A> x;` when neither `N` nor `A` names a
+                    // type, and reads the comparison `(N < A) > x` instead.
+                    let name = self.expression_range(self.pos, open);
+                    let argument = self.expression_range(open + 1, close);
+                    let assignment = (close + 2..end).find(|&i| self.text(i) == "=");
+                    let object = self.expression_range(close + 1, assignment.unwrap_or(end));
+                    let less = Expr {
+                        span: self.span(self.pos, close),
+                        kind: ExprKind::Binary {
+                            op: "<".into(),
+                            left: Box::new(name),
+                            right: Box::new(argument),
+                        },
+                    };
+                    let mut expression = Expr {
+                        span: self.span(self.pos, assignment.unwrap_or(end)),
+                        kind: ExprKind::Binary {
+                            op: ">".into(),
+                            left: Box::new(less),
+                            right: Box::new(object),
+                        },
+                    };
+                    if let Some(at) = assignment {
+                        let value = self.expression_range(at + 1, end);
+                        expression = Expr {
+                            span: self.span(start, end),
+                            kind: ExprKind::Binary {
+                                op: "=".into(),
+                                left: Box::new(expression),
+                                right: Box::new(value),
+                            },
+                        };
+                    }
+                    self.pos = end;
+                    self.finish_statement(start);
+                    StmtKind::Expression(expression)
                 } else if self.looks_declaration(self.pos, end)
                     || (attributes_end > self.pos && {
-                        let base_end = self.specifier_end(self.pos, end);
+                        let base_end = self.declaration_specifier_end(self.pos, end);
                         let (name, suffix) = self.declarator_name(base_end, end);
                         self.text(base_end) == "("
                             && suffix == end
@@ -781,7 +890,9 @@ impl Parser<'_> {
                     };
                     let mut recovered_declarator = false;
                     let mut suffixes = Vec::new();
-                    for (a, b) in self.split_ranges(self.specifier_end(start, end), end, ",") {
+                    for (a, b) in
+                        self.split_ranges(self.declaration_specifier_end(start, end), end, ",")
+                    {
                         let (_, mut after) = self.declarator_name(a, b);
                         while let Some(next) = self.skip_attribute(after, b) {
                             after = next;
@@ -859,7 +970,22 @@ impl Parser<'_> {
                     let expression = self.expression_range(self.pos, colon);
                     self.pos = end;
                     self.finish_statement(start);
-                    StmtKind::Expression(expression)
+                    if self.text(colon) == "::" {
+                        // The statement lacks its semicolon before the second
+                        // colon, which also fails an enclosing control statement.
+                        StmtKind::Sequence(vec![
+                            Stmt {
+                                kind: StmtKind::Problem,
+                                span: expression.span.clone(),
+                            },
+                            Stmt {
+                                span: expression.span.clone(),
+                                kind: StmtKind::Expression(expression),
+                            },
+                        ])
+                    } else {
+                        StmtKind::Expression(expression)
+                    }
                 } else if let Some(suffix) = self.stray_postfix_operator(self.pos, end) {
                     let expression = self.expression_range(self.pos, suffix);
                     self.pos = end;
@@ -891,6 +1017,7 @@ impl Parser<'_> {
                         second,
                     ])
                 } else {
+                    let diagnostics = self.diagnostics.len();
                     let expression = self.expression(0);
                     if matches!(self.peek(), ")" | "]")
                         && (self.pos..end).all(|i| matches!(self.text(i), ")" | "]"))
@@ -946,7 +1073,22 @@ impl Parser<'_> {
                         && self.text(self.pos + 1) == "("
                         && matches!(&expression.kind, ExprKind::Binary { op, .. } if op == "=")
                     {
-                        StmtKind::Expression(expression)
+                        if self.cdt_failures {
+                            // CDT's missing semicolon also fails an enclosing
+                            // label or control statement.
+                            StmtKind::Sequence(vec![
+                                Stmt {
+                                    kind: StmtKind::Problem,
+                                    span: expression.span.clone(),
+                                },
+                                Stmt {
+                                    span: expression.span.clone(),
+                                    kind: StmtKind::Expression(expression),
+                                },
+                            ])
+                        } else {
+                            StmtKind::Expression(expression)
+                        }
                     } else if self.pos + 2 == end
                         && self.tokens[self.pos].kind == TokenKind::Identifier
                         && self.tokens[self.pos + 1].kind == TokenKind::Identifier
@@ -967,6 +1109,17 @@ impl Parser<'_> {
                         && self.tokens[start + 2].kind == TokenKind::Identifier
                     {
                         StmtKind::Declaration(self.declarations_range(start, self.pos))
+                    } else if !self.at(";")
+                        && !matches!(self.peek(), "}" | "")
+                        && self.cdt_failures
+                        && self.unclosed_conditional(start, self.pos)
+                    {
+                        // CDT cannot complete the conditional: the whole
+                        // statement is a problem, recovered without an error.
+                        self.diagnostics.truncate(diagnostics);
+                        self.pos = end;
+                        self.finish_statement(start);
+                        StmtKind::Problem
                     } else if !self.at(";") && !matches!(self.peek(), "}" | "") {
                         let mut expressions = vec![expression];
                         self.diagnose(start, end, "unsupported expression statement syntax");
@@ -990,6 +1143,79 @@ impl Parser<'_> {
             kind,
             span: self.span(start, self.pos),
         }
+    }
+
+    pub(super) fn is_consteval_if(&self, start: usize) -> bool {
+        self.text(start) == "if"
+            && (self.text(start + 1) == "consteval"
+                || (matches!(self.text(start + 1), "!" | "not")
+                    && self.text(start + 2) == "consteval"))
+    }
+
+    pub(super) fn consteval_if_statement(&mut self, start: usize) -> Stmt {
+        let negated = self.text(start + 1) != "consteval";
+        let first = start + 2 + usize::from(negated);
+        let arms = (|| {
+            let first_end = self.compound_statement_end(first)?;
+            let (second, end) = if self.text(first_end) == "else" {
+                let second = first_end + 1;
+                let second_end = self.compound_statement_end(second)?;
+                (Some((second, second_end)), second_end)
+            } else {
+                (None, first_end)
+            };
+            Some((
+                if negated {
+                    Some((first, first_end))
+                } else {
+                    second
+                },
+                end,
+            ))
+        })();
+        let Some((runtime, end)) = arms else {
+            self.pos = self.problem_statement_end(first);
+            self.diagnose(
+                start,
+                self.pos,
+                "consteval if requires complete compound statements",
+            );
+            return self.problem_statement(start, false);
+        };
+        if self.joern_cpp_control_flow {
+            self.pos = self.problem_statement_end(first).min(end);
+            return self.problem_statement(start, false);
+        }
+        let body = runtime.map(|(arm_start, arm_end)| {
+            self.pos = arm_start;
+            let previous_limit = std::mem::replace(&mut self.limit, arm_end);
+            // Isolate type evidence created by the newly recovered compound.
+            // This also prevents local aliases from changing later methods.
+            self.consteval_alias_undo.push(HashMap::new());
+            let imports = self.imports.clone();
+            let namespace_count = self.using_namespaces.len();
+            let outer_recovery = self.asm_problem_recovery;
+            let statement = self.statement();
+            self.asm_problem_recovery = outer_recovery;
+            let aliases = self.consteval_alias_undo.pop().unwrap();
+            self.restore_aliases(aliases);
+            self.imports = imports;
+            self.using_namespaces.truncate(namespace_count);
+            self.limit = previous_limit;
+            Box::new(statement)
+        });
+        self.pos = end;
+        Stmt {
+            kind: StmtKind::ConstevalIf(body),
+            span: self.span(start, end),
+        }
+    }
+
+    pub(super) fn compound_statement_end(&self, start: usize) -> Option<usize> {
+        if !matches!(self.text(start), "{" | "<%") {
+            return None;
+        }
+        Some(self.matching(start, self.limit)? + 1)
     }
 
     pub(super) fn statement_end(&self, start: usize) -> usize {
@@ -1060,7 +1286,7 @@ impl Parser<'_> {
             && self
                 .function_header(start, declaration_end)
                 .is_some_and(|header| {
-                    let base_end = self.specifier_end(start, declaration_end);
+                    let base_end = self.declaration_specifier_end(start, declaration_end);
                     base_end < header.name_start
                         && (base_end..header.name_start).all(|i| {
                             matches!(self.text(i), "*" | "&" | "&&") || qualifier(self.text(i))
@@ -1069,7 +1295,7 @@ impl Parser<'_> {
         let condition_declaration = self.cpp
             && (recovered_prototype
                 || (self.looks_declaration(start, declaration_end) && {
-                    let base_end = self.specifier_end(start, declaration_end);
+                    let base_end = self.declaration_specifier_end(start, declaration_end);
                     let (_, after_name) = self.declarator_name(base_end, declaration_end);
                     matches!(self.text(after_name), "=" | "{")
                 }));
@@ -1134,7 +1360,7 @@ impl Parser<'_> {
             {
                 let saved_scope = (clauses.len() == 2).then(|| {
                     (
-                        self.variables.clone(),
+                        self.variables.checkpoint(),
                         self.variable_types.clone(),
                         self.variable_closures.clone(),
                     )
@@ -1170,8 +1396,8 @@ impl Parser<'_> {
                 self.pos = end;
                 self.expect(")");
                 let body = Box::new(self.statement());
-                if let Some((variables, types, closures)) = saved_scope {
-                    self.variables = variables;
+                if let Some((variable_scope, types, closures)) = saved_scope {
+                    self.variables.restore(variable_scope);
                     self.variable_types = types;
                     self.variable_closures = closures;
                 }
@@ -1203,7 +1429,7 @@ impl Parser<'_> {
                 || self.unpaired_expression_colon(a, b).is_some()
                 || self.star_literal_problem(a, b)
                 || if declaration {
-                    let base = self.specifier_end(a, b);
+                    let base = self.declaration_specifier_end(a, b);
                     let (_, after) = self.declarator_name(base, b);
                     self.declaration_shape_problem(a, b)
                         || self.declaration_expression_problem(a, b)
@@ -1288,6 +1514,7 @@ impl Parser<'_> {
                     | "noexcept"
             )
             || self.skip_attribute(start, self.limit).is_some()
+            || self.cpp_new_placement_end(start, self.limit).is_some()
         {
             return None;
         }

@@ -1,6 +1,31 @@
 use super::*;
 
 #[test]
+fn cpp_qualified_template_arguments_keep_the_less_token() {
+    let source = "W<::n::A> <::> <::: <::";
+    let spellings = |cpp| {
+        let (tokens, diagnostics, _) = lex_preprocessed_with_macros_for_language(source, true, cpp);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        tokens
+            .into_iter()
+            .map(|token| &source[token.span.start..token.span.end])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        spellings(true),
+        [
+            "W", "<", "::", "n", "::", "A", ">", "<:", ":>", "<:", "::", "<", "::"
+        ]
+    );
+    assert_eq!(
+        spellings(false),
+        [
+            "W", "<:", ":", "n", "::", "A", ">", "<:", ":>", "<:", "::", "<:", ":"
+        ]
+    );
+}
+
+#[test]
 fn keeps_lines_and_literal_contents() {
     let source = "# 77 \"unit.c\"\n/* a\ncomment */ int f(){return '\\'' + 0x1p-2;}";
     let (tokens, errors) = lex(source);

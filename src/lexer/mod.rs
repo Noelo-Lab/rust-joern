@@ -332,6 +332,23 @@ pub(crate) fn lex_preprocessed_with_macros_for_language(
                         }
                     }
                     kind = TokenKind::Identifier;
+                    if active && &source[start..at] == "__pragma" {
+                        if let Some(end) = msvc_pragma_end(bytes, at) {
+                            at = end;
+                            ignored = true;
+                        } else {
+                            diagnostics.push(ParseDiagnostic {
+                                message: "malformed MSVC __pragma".into(),
+                                span: Span {
+                                    start,
+                                    end: at,
+                                    line: start_line,
+                                    column: start_column,
+                                    end_line: start_line,
+                                },
+                            });
+                        }
+                    }
                 } else if bytes[at].is_ascii_digit()
                     || (bytes[at] == b'.' && bytes.get(at + 1).is_some_and(u8::is_ascii_digit))
                 {
@@ -355,10 +372,19 @@ pub(crate) fn lex_preprocessed_with_macros_for_language(
                         "||", "<=", ">=", "==", "!=", "+=", "-=", "*=", "/=", "%=", "&=", "|=",
                         "^=", "<<", ">>", "::", "##", "<:", ":>", "<%", "%>", "%:",
                     ];
-                    at += OPERATORS
-                        .iter()
-                        .find(|op| source[start..].starts_with(**op))
-                        .map_or(1, |op| op.len());
+                    let tail = &source[start..];
+                    at += if cpp
+                        && tail.starts_with("<::")
+                        && !matches!(bytes.get(start + 3), Some(b':' | b'>'))
+                    {
+                        // C++ [lex.pptoken] gives this '<' its own token.
+                        1
+                    } else {
+                        OPERATORS
+                            .iter()
+                            .find(|op| tail.starts_with(**op))
+                            .map_or(1, |op| op.len())
+                    };
                 }
             }
         }
