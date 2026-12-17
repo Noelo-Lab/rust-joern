@@ -52,3 +52,37 @@ struct Writer { int count; int put(int n) { if (n) tick(n); return count += n; }
     assert!(put.cpg.nodes.iter().all(|n| n.kind != "METHOD_REF"));
     assert_eq!(put.cfg.nodes.iter().filter(|n| n.is_entrypoint).count(), 1);
 }
+
+#[test]
+fn unresolved_types_keep_a_specialization_apart_from_its_primary() {
+    // Full names from original Joern 4.0.150. One shared name would let the
+    // specialization replace the primary template's larger body.
+    let analysis = parse(
+        "int tick(int);
+struct C { template<class T> T to(uint64_t) const; };
+template<class T> int f(uint64_t x) { if (x) return 1; return 0; }
+template<> int f<int>(uint64_t x) { return 4; }
+template<class T> int g(int x) { if (x) return 1; return 0; }
+template<> int g<std::string>(int x) { return 4; }
+template<class T> int h(int x) { if (x) return 1; return 0; }
+template<> int h<C>(int x) { return 4; }
+template<> double C::to<double>(uint64_t n) const { return tick(n); }",
+    );
+    let names: Vec<_> = analysis
+        .functions
+        .iter()
+        .filter(|f| f.start_line > 2)
+        .map(|f| (f.start_line, f.fullname.as_str()))
+        .collect();
+    for expected in [
+        (3, "f:int(ANY)"),
+        (4, "f<int>:<unresolvedSignature>"),
+        (5, "g:int(int)"),
+        (6, "g<std.string>:<unresolvedSignature>"),
+        (7, "h:int(int)"),
+        (8, "h:int(int)"),
+        (9, "C.to<double>:<unresolvedSignature>"),
+    ] {
+        assert!(names.contains(&expected), "{expected:?} in {names:?}");
+    }
+}

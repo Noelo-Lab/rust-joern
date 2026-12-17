@@ -1702,6 +1702,76 @@ impl Parser<'_> {
             && self.text(start + 2) == ">"
     }
 
+    /// CDT cannot match `template<> f<A>(...)` with its primary template if
+    /// a type in its arguments or signature is unresolved.
+    fn unmatched_specialization(
+        &self,
+        return_start: usize,
+        header: &Header,
+        body_start: usize,
+        signature: &str,
+    ) -> bool {
+        let open = header.parameters_start - 1;
+        if !matches!(self.text(open - 1), ">" | ">>") {
+            return false;
+        }
+        let Some(arguments) =
+            (header.name_start..open).find(|&i| self.text(i) == "<" || self.text(i) == "operator")
+        else {
+            return false;
+        };
+        if self.text(arguments) == "operator" {
+            return false;
+        }
+        let trailing = (header.parameters_end + 1..body_start).find(|&i| self.text(i) == "->");
+        signature.contains("ANY")
+            || !self.type_names_resolve(return_start, header.name_start)
+            || !self.type_names_resolve(arguments + 1, open)
+            || trailing.is_some_and(|arrow| !self.type_names_resolve(arrow + 1, body_start))
+            || self
+                .split_ranges(header.parameters_start, header.parameters_end, ",")
+                .into_iter()
+                .any(|(a, b)| {
+                    a < b && !self.type_names_resolve(a, self.parameter_specifier_end(a, b))
+                })
+    }
+
+    fn type_names_resolve(&self, start: usize, end: usize) -> bool {
+        let mut i = start;
+        while i < end {
+            if let Some(after) = self.skip_attribute(i, end) {
+                i = after;
+                continue;
+            }
+            if self.tokens[i].kind != TokenKind::Identifier {
+                i += 1;
+                continue;
+            }
+            let from = i;
+            i += 1;
+            while i + 1 < end && self.text(i) == "::" {
+                i += 2;
+            }
+            let word = self.text(from);
+            let known = i == from + 1
+                && (self.type_word(word)
+                    || qualifier(word)
+                    || matches!(
+                        word,
+                        "auto" | "struct" | "class" | "union" | "enum" | "typename"
+                    )
+                    || self.explicit_types.contains(word));
+            if !known
+                && self
+                    .resolve_class_name(&(from..i).map(|at| self.text(at)).collect::<String>())
+                    .is_none()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn specialized_function_name(&self, start: usize, open: usize) -> Option<usize> {
         if !self.explicit_specialization_head(start) || self.record_depth != 0 {
             return None;
@@ -3005,6 +3075,14 @@ impl Parser<'_> {
         });
         let explicit_specialization =
             self.explicit_specialization_head(start) && self.text(header.name_start + 1) == "<";
+        let unmatched_specialization = definition
+            && self.explicit_specialization_head(start)
+            && self.unmatched_specialization(
+                return_start,
+                &header,
+                body_start,
+                binding_signature.as_deref().unwrap_or_default(),
+            );
         // Different explicit template arguments can have the same function
         // signature. Keep both written bodies under CDT's exported name.
         let check_duplicate =
@@ -3047,7 +3125,17 @@ impl Parser<'_> {
                 .cloned()
                 .unwrap_or_default()
         };
-        let full_name = if duplicate_binding {
+        let full_name = if unmatched_specialization {
+            // CDT has no binding for this definition. Joern keeps it apart
+            // from the primary template under its name as written.
+            format!(
+                "{}:<unresolvedSignature>",
+                (header.name_start..header.parameters_start - 1)
+                    .map(|i| self.text(i))
+                    .collect::<String>()
+                    .replace("::", ".")
+            )
+        } else if duplicate_binding {
             format!("{}:<unresolvedSignature>", header.name.replace("::", "."))
         } else if self.cpp && !extern_c {
             format!(
