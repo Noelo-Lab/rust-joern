@@ -279,19 +279,19 @@ reports these loops as differences, and DecBench's GED cache needs a new
 
 ## Literal `if constexpr` conditions select one CFG branch
 
-**Introduced** 2026-11-11, [PR #26](https://github.com/Noelo-Lab/rust-joern/pull/26).
+**Introduced:** 2026-11-11, [PR #26](https://github.com/Noelo-Lab/rust-joern/pull/26).
 
 **Joern:** 4.0.150 emits both successors for the literal `if constexpr` cases
 in the comparison fixture.
 
 **Rust Joern:** a boolean or recognized integer literal selects the executed
-branch. The condition and discarded statements retain their AST nodes. An
-unresolved condition reports an error diagnostic and keeps the structural CFG
-available in non-strict mode. Init-statements and conditions that require
-name lookup, constant evaluation, or template instantiation are unresolved.
+branch. The condition and discarded statements retain their AST nodes. Every
+other condition, such as `std::is_same_v<T, U>` or `sizeof(T) == 8`, keeps both
+branches as in Joern, without a diagnostic: it needs name lookup, constant
+evaluation or template instantiation, and strict parsing must still accept the
+file.
 
-**Why:** C++17 discards the unselected substatement at compile time. A generic
-conditional graph cannot stand for an instantiated function. See the
+**Why:** C++17 discards the unselected substatement at compile time. See the
 [C++ draft's if statement](https://eel.is/c++draft/stmt.if).
 
 **Affects:** raw and normalized CFGs and their data-flow projections. Ordinary

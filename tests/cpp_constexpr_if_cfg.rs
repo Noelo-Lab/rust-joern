@@ -81,54 +81,34 @@ fn runtime_if_and_joern_constexpr_mode_keep_both_edges() {
 }
 
 #[test]
-fn a_dependent_condition_is_a_diagnostic_except_in_compatibility_mode() {
-    let source = "int one(int); int two(int);
+fn an_unresolved_condition_keeps_both_branches_without_a_diagnostic() {
+    let source = "int init(); int one(int); int two(int);
         template<bool Pick> int choose(int x) {
             if constexpr (Pick) return one(x); else return two(x);
+        }
+        template<class T> int size(int x) {
+            if constexpr (sizeof(T) == 8) return one(x); else return two(x);
+        }
+        int with_init(int x) {
+            if constexpr (int y = init(); true) return one(x); else return two(x);
         }";
-    let message = analyze(source, "constexpr.cpp", &options()).unwrap_err();
-    assert!(message.contains("if constexpr condition requires compile-time evaluation"));
-    let compat = analyze(
-        source,
-        "constexpr.cpp",
-        &Options {
-            joern_cpp_control_flow: true,
-            ..options()
-        },
-    )
-    .unwrap();
-    let function = compat
-        .functions
-        .iter()
-        .find(|f| f.name == "choose")
+    for compat in [false, true] {
+        let result = analyze(
+            source,
+            "constexpr.cpp",
+            &Options {
+                joern_cpp_control_flow: compat,
+                ..options()
+            },
+        )
         .unwrap();
-    assert!(has_cfg_call(function, "one(x)"));
-    assert!(has_cfg_call(function, "two(x)"));
-}
-
-#[test]
-fn a_runtime_init_statement_never_disappears_as_a_literal_condition() {
-    let source = "int init(); int one(int); int two(int);
-        int with_init() { if constexpr (int x = init(); true) return one(x); else return two(x); }";
-    let result = analyze(
-        source,
-        "constexpr.cpp",
-        &Options {
-            strict: false,
-            ..options()
-        },
-    )
-    .unwrap();
-    assert!(result.diagnostics.iter().any(|d| {
-        d.message
-            .contains("if constexpr condition requires compile-time evaluation")
-    }));
-    let function = result
-        .functions
-        .iter()
-        .find(|f| f.name == "with_init")
-        .unwrap();
-    assert!(has_cfg_call(function, "init()"));
+        assert!(result.diagnostics.is_empty());
+        for name in ["choose", "size", "with_init"] {
+            let function = result.functions.iter().find(|f| f.name == name).unwrap();
+            assert!(has_cfg_call(function, "one(x)"), "{name}");
+            assert!(has_cfg_call(function, "two(x)"), "{name}");
+        }
+    }
 }
 
 #[test]

@@ -1781,18 +1781,11 @@ impl Builder<'_> {
                 consequence,
                 alternative,
             } => {
-                let selected = if *is_constexpr && !self.joern_cpp_control_flow {
-                    let selected = literal_truth(condition);
-                    if selected.is_none() {
-                        self.unsupported(
-                            &condition.span,
-                            "if constexpr condition requires compile-time evaluation",
-                        );
-                    }
-                    selected
-                } else {
-                    None
-                };
+                // Only a literal selects a branch here. Any other condition is
+                // value-dependent or needs constant evaluation: keep both.
+                let selected = (*is_constexpr && !self.joern_cpp_control_flow)
+                    .then(|| literal_truth(condition))
+                    .flatten();
                 let id = self.control(statement, parent, "IF");
                 self.scopes.push(HashMap::new());
                 let condition = self.condition(condition, id, true);
