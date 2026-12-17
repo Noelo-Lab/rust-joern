@@ -379,6 +379,8 @@ impl Builder<'_> {
             && binding.is_none()
             && !self.inherited_bindings.contains_key(name)
             && !self.is_for_initializer_name(name)
+            // A data member hides a namespace function of the same name.
+            && !self.implicit_fields.contains_key(name)
             && self.functions.contains(name);
         let expected_signature = (known_function && self.cpp)
             .then(|| {
