@@ -1152,6 +1152,11 @@ impl Parser<'_> {
             } else {
                 self.function_header_in(start, cursor, file_scope)
             };
+            if let Some(body) = header.as_ref().and_then(|header| {
+                self.constructor_body_after_initializers(header, prefix, cursor, self.limit)
+            }) {
+                cursor = body;
+            }
             // CDT accepts K&R definitions. Their parameter declarations contain
             // semicolons before the function body, unlike ordinary prototypes.
             if self.text(cursor) == ";"
@@ -1336,11 +1341,11 @@ impl Parser<'_> {
                                 .insert(nested.clone(), parameters.len());
                         }
                         let close = self.matching(cursor, self.limit).unwrap_or(self.limit);
-                        let fields = self.collect_class_fields(cursor + 1, close);
+                        let fields = self.collect_class_fields(&nested, cursor + 1, close);
                         self.scalar_constructor_classes.remove(&nested);
                         if self.constructor_initializers
-                            && let Some(pointer_types) =
-                                self.scalar_constructor_class(start, cursor, close, &fields)
+                            && let Some(pointer_types) = self
+                                .scalar_constructor_class(&nested, start, cursor, close, &fields)
                         {
                             self.scalar_constructor_classes
                                 .insert(nested.clone(), pointer_types);
@@ -1865,7 +1870,84 @@ impl Parser<'_> {
         Some(header)
     }
 
-    fn collect_class_fields(&self, start: usize, end: usize) -> Vec<(String, String)> {
+    /// A top-level brace can belong to a member initializer rather than to
+    /// the compound statement. Only move past a complete initializer list.
+    fn constructor_body_after_initializers(
+        &self,
+        header: &Header,
+        scope: &str,
+        first_brace: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        if !self.cpp || self.text(first_brace) != "{" {
+            return None;
+        }
+        let mut cursor = self.initializer_list_colon(header.parameters_end + 1, first_brace)?;
+        let constructor = match header.name.rsplit_once("::") {
+            // An isolated definition may name a class this unit lacks.
+            Some((owner, name)) => {
+                let owner = owner.split('<').next().unwrap_or(owner);
+                owner.rsplit("::").next() == Some(name)
+            }
+            None => {
+                self.class_scopes.contains(scope) && scope.rsplit("::").next() == Some(&header.name)
+            }
+        };
+        if !constructor {
+            return None;
+        }
+        loop {
+            let open = self.member_initializer_group(cursor + 1, limit)?;
+            cursor = self.matching(open, limit)? + 1;
+            if self.text(cursor) == "..." {
+                cursor += 1;
+            }
+            match self.text(cursor) {
+                "{" => return (cursor < limit && cursor > first_brace).then_some(cursor),
+                "," => (),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The `(` or `{` after a mem-initializer-id: a member, or a base class
+    /// that may be qualified and carry template arguments.
+    fn member_initializer_group(&self, mut at: usize, limit: usize) -> Option<usize> {
+        if self.text(at) == "::" {
+            at += 1;
+        }
+        loop {
+            if matches!(self.text(at), "typename" | "template") {
+                at += 1;
+            }
+            if at >= limit || self.tokens[at].kind != TokenKind::Identifier {
+                return None;
+            }
+            at += 1;
+            if self.text(at) == "<" {
+                at = self.angle_close(at, limit)? + 1;
+            }
+            if self.text(at) != "::" {
+                return (at < limit && matches!(self.text(at), "(" | "{")).then_some(at);
+            }
+            at += 1;
+        }
+    }
+
+    fn initializer_list_colon(&self, start: usize, end: usize) -> Option<usize> {
+        let mut cursor = start;
+        while cursor < end {
+            match self.text(cursor) {
+                ":" => return Some(cursor),
+                "(" | "[" => cursor = self.matching(cursor, end)? + 1,
+                "?" => return None,
+                _ => cursor += 1,
+            }
+        }
+        None
+    }
+
+    fn collect_class_fields(&self, scope: &str, start: usize, end: usize) -> Vec<(String, String)> {
         let mut fields = Vec::new();
         let mut at = start;
         while at < end {
@@ -1886,7 +1968,14 @@ impl Parser<'_> {
             if at >= end {
                 break;
             }
-            let method = self.function_header(from, at).is_some();
+            let header = self.function_header(from, at);
+            if let Some(body) = header
+                .as_ref()
+                .and_then(|header| self.constructor_body_after_initializers(header, scope, at, end))
+            {
+                at = body;
+            }
+            let method = header.is_some();
             if self.text(at) == "{" {
                 at = self.matching(at, end).map_or(end, |close| close + 1);
                 if method {
@@ -1930,6 +2019,7 @@ impl Parser<'_> {
 
     fn scalar_constructor_class(
         &self,
+        scope: &str,
         start: usize,
         open: usize,
         end: usize,
@@ -1968,8 +2058,13 @@ impl Parser<'_> {
             if (from..at).any(|i| self.text(i) == "(" && self.text(i + 1) == "*") {
                 return None;
             }
-            if self.function_header(from, at).is_some() {
+            if let Some(header) = self.function_header(from, at) {
                 if self.text(at) == "{" {
+                    if let Some(body) =
+                        self.constructor_body_after_initializers(&header, scope, at, end)
+                    {
+                        at = body;
+                    }
                     let close = self.matching(at, end)?;
                     at = close;
                 }
@@ -2129,7 +2224,7 @@ impl Parser<'_> {
         for (a, b) in self.split_ranges(start, end, ",") {
             if a + 2 >= b
                 || self.tokens[a].kind != TokenKind::Identifier
-                || self.text(a + 1) != "("
+                || !matches!(self.text(a + 1), "(" | "{")
                 || self.matching(a + 1, b) != Some(b - 1)
                 || self.split_ranges(a + 2, b - 1, ",").len() != 1
                 || a + 2 == b - 1
@@ -2150,14 +2245,31 @@ impl Parser<'_> {
         for (member, expected_type) in fields {
             let &(a, b) = entries.get(member)?;
             let value = self.expression_range(a + 2, b - 1);
-            if !self.scalar_initialization_value(
-                &value,
-                expected_type,
-                fields,
-                functions,
-                pointer_members.get(member).map(String::as_str),
-                pointer_parameters,
-            ) {
+            let supported = if self.text(a + 1) == "{" {
+                // List initialization rejects narrowing. Admit only literals
+                // whose destination and representability are established.
+                match (&value.kind, expected_type.as_str()) {
+                    (ExprKind::Literal(text), "int") => {
+                        // C++ guarantees at least a 16-bit int.
+                        (text == "0" || !text.starts_with('0'))
+                            && text.bytes().all(|byte| byte.is_ascii_digit())
+                            && text.parse::<i16>().is_ok()
+                    }
+                    (ExprKind::Literal(text), "bool") => matches!(text.as_str(), "true" | "false"),
+                    (ExprKind::Literal(text), ty) if ty.contains('*') => text == "nullptr",
+                    _ => false,
+                }
+            } else {
+                self.scalar_initialization_value(
+                    &value,
+                    expected_type,
+                    fields,
+                    functions,
+                    pointer_members.get(member).map(String::as_str),
+                    pointer_parameters,
+                )
+            };
+            if !supported {
                 return None;
             }
             plan.push(MemberInitialization {
@@ -2271,11 +2383,10 @@ impl Parser<'_> {
         definition: bool,
         functions: &mut Vec<Function>,
     ) {
-        let initializer_guard = if self.cpp
-            && self.constructor_initializers
-            && definition
-            && (header.parameters_end + 1..body_start).any(|i| self.text(i) == ":")
-        {
+        let initializer_colon = (self.cpp && definition)
+            .then(|| self.initializer_list_colon(header.parameters_end + 1, body_start))
+            .flatten();
+        let initializer_guard = if initializer_colon.is_some() && self.constructor_initializers {
             let index = self.diagnostics.len();
             self.diagnose(header.parameters_end + 1, body_start,
                 "constructor member-initializer CFG is unsupported: complete explicit scalar-member plan required");
@@ -2526,8 +2637,10 @@ impl Parser<'_> {
         let old_function_member_cv = self.function_member_cv;
         let old_body_context = self.in_function_body;
         self.in_function_body = false;
+        // A lambda in a member initializer is not a K&R declaration.
+        let suffix_end = initializer_colon.unwrap_or(body_start);
         let parameters =
-            if definition && (header.parameters_end + 1..body_start).any(|i| self.text(i) == ";") {
+            if definition && (header.parameters_end + 1..suffix_end).any(|i| self.text(i) == ";") {
                 let mut declared = Vec::new();
                 for (a, b) in self.split_ranges(header.parameters_end + 1, body_start, ";") {
                     if a < b {
@@ -2769,7 +2882,7 @@ impl Parser<'_> {
         }
         if self.constructor_initializers
             && definition
-            && !((header.parameters_end + 1..body_start).any(|i| self.text(i) == ":"))
+            && initializer_colon.is_none()
             && qualified_name.rsplit_once("::").is_some_and(|(owner, _)| {
                 owner.rsplit("::").next() == Some(name.as_str())
                     && (!self.scalar_constructor_classes.contains_key(owner)
@@ -2783,9 +2896,7 @@ impl Parser<'_> {
             );
         }
         let constructor_initializers = if definition {
-            if let Some(colon) =
-                (header.parameters_end + 1..body_start).find(|i| self.text(*i) == ":")
-            {
+            if let Some(colon) = initializer_colon {
                 let owner = qualified_name.rsplit_once("::").map(|(owner, _)| owner);
                 let plan = if self.constructor_initializers
                     && let Some(owner) =
@@ -2795,6 +2906,7 @@ impl Parser<'_> {
                 {
                     let pointer_parameters = if self.record_depth > 0
                         && owner == prefix
+                        && self.text(start) != "template"
                         && !header.name.contains("::")
                         && !pointer_members.is_empty()
                     {
@@ -2825,6 +2937,17 @@ impl Parser<'_> {
                     // Joern's CFG starts at the body and has no node for a
                     // member initializer. Only the opt-in profile, whose guard
                     // diagnostic is still pending here, requires a plan.
+                    if initializer_guard.is_none()
+                        && !matches!(self.text(body_start - 1), ")" | "}" | "...")
+                    {
+                        // This brace is an initializer whose list was not
+                        // recognized, not the constructor's body.
+                        self.diagnose(
+                            colon,
+                            body_start,
+                            "constructor body after a braced member initializer is not recognized",
+                        );
+                    }
                     Vec::new()
                 }
             } else {

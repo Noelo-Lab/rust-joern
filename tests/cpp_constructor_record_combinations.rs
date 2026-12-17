@@ -90,3 +90,47 @@ fn defaulted_members_are_definitions_in_source_order() {
             .any(|n| n.kind == "METHOD_PARAMETER_IN" && n.name.as_deref() == Some("this"))
     );
 }
+
+fn calls(source: &str, name: &str) -> Vec<String> {
+    functions(source)
+        .into_iter()
+        .find(|(n, _, _)| n == name)
+        .unwrap_or_else(|| panic!("{source}: no {name}"))
+        .2
+}
+
+#[test]
+fn braced_initializers_never_replace_the_constructor_body() {
+    // Each result was checked against original Joern 4.0.150.
+    let base =
+        "void body(); int mk(); template <class T, bool B = true> struct B1 { B1(int = 0) {} };
+         namespace n { struct B2 { B2(int = 0) {} }; }";
+    for source in [
+        "struct A { int x; A(); }; A::A() : x{} { body(); }",
+        "struct A : B1<int> { int x; A(); }; A::A() : B1<int>{}, x{1} { body(); }",
+        "struct A : n::B2 { A() : ::n::B2{mk()} { body(); } };",
+        "template <class... T> struct A : T... { A(int v) : T{v}... { body(); } };",
+        "N::A::A() : x{} { body(); }",
+        "template <class F> int call(F f) { return f(); }
+         struct A { int x; int y; A(int v) : x(call([v] { return v; })), y{call([] { return 1; })} { body(); } };",
+    ] {
+        let source = format!("{base} {source}");
+        assert_eq!(calls(&source, "A"), ["body"], "{source}");
+    }
+}
+
+#[test]
+fn an_unrecognized_braced_initializer_fails_closed() {
+    let options = Options {
+        language: Some("c++".into()),
+        preprocessed: true,
+        strict: true,
+        ..Options::default()
+    };
+    let source = "void body(); struct A { int x; A(); }; A::A() : MACRO x{} { body(); }";
+    let error = analyze(source, "input.cpp", &options).unwrap_err();
+    assert!(
+        error.to_string().contains("braced member initializer"),
+        "{error}"
+    );
+}

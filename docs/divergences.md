@@ -6,6 +6,17 @@ graphs it affects and how to restore the reference behavior. Add an entry, newes
 first, in the change that introduces a divergence. Fixes that restore parity
 belong in regression fixtures, not here.
 
+## Braced scalar constructor initializers
+
+**Recorded:** 2026-11-14, follow-up to [PR #5](https://github.com/Noelo-Lab/rust-joern/pull/5).
+
+Joern 4.0.150 recovers the constructor body in the checked C++11 example.
+The existing opt-in `cpp_constructor_initializers` profile additionally emits
+normal-completion field writes for a proved single braced literal. Initialization
+follows field declaration order, even when the initializer list is reordered.
+Without the profile these extra nodes are absent and the constructor keeps only
+its body, as in Joern.
+
 ## Unknown template-id declarations stay declarations
 
 **Recorded:** 2026-11-23, [PR #68](https://github.com/Noelo-Lab/rust-joern/pull/68), which added the Joern behavior under
@@ -447,8 +458,7 @@ The experimental `cpp_constructor_initializers` CFG-only profile retains proved
 explicit scalar member initializations in declaration order before the body.
 Original Joern 4.0.150 can omit constructor initializer effects; an empty-body
 CFG is therefore not the parity target for this opt-in profile. Ordinary options
-remain unchanged and still diagnose unsupported initializer syntax. This has
-not changed the DecBench parser pin or metrics. See
+keep Joern's body-only CFG without a diagnostic. This has not changed the DecBench parser pin or metrics. See
 [the profile contract](cpp-constructor-initializers.md) for the admitted subset,
 normal-completion-only scope and checkpointed corpus qualification driver.
 
