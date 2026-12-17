@@ -163,7 +163,7 @@ fn parse_unit(
     let later = parser.later_function_names(&functions);
     let declaration_count = functions
         .iter()
-        .filter(|function| matches!(function.body.kind, StmtKind::Empty))
+        .filter(|function| function.is_declaration())
         .map(|function| function.full_name.as_str())
         .collect::<HashSet<_>>()
         .len();
@@ -171,14 +171,14 @@ fn parse_unit(
     // matching definition after visiting every translation-unit declaration.
     let definitions: HashSet<_> = functions
         .iter()
-        .filter(|f| !matches!(f.body.kind, StmtKind::Empty))
+        .filter(|f| !f.is_declaration())
         .map(|f| f.full_name.clone())
         .collect();
     // registerMethodDeclaration keeps the first declaration it visits, which
     // may be a block-scope one inside an earlier function body.
     let mut first_declaration: HashMap<String, usize> = HashMap::new();
     for function in &functions {
-        if matches!(function.body.kind, StmtKind::Empty) {
+        if function.is_declaration() {
             first_declaration
                 .entry(function.full_name.clone())
                 .and_modify(|start| *start = (*start).min(function.span.start))
@@ -187,19 +187,19 @@ fn parse_unit(
     }
     let mut declarations = HashSet::new();
     functions.retain(|f| {
-        !matches!(f.body.kind, StmtKind::Empty)
+        !f.is_declaration()
             || !definitions.contains(&f.full_name)
                 && first_declaration[&f.full_name] == f.span.start
                 && declarations.insert(f.full_name.clone())
     });
     let declaration_names: Vec<_> = functions
         .iter()
-        .filter(|function| matches!(function.body.kind, StmtKind::Empty))
+        .filter(|function| function.is_declaration())
         .map(|function| function.full_name.clone())
         .collect();
     let ranks = joern_declaration_order(&declaration_names, declaration_count);
     functions.sort_by_key(|f| {
-        if matches!(f.body.kind, StmtKind::Empty) {
+        if f.is_declaration() {
             (true, ranks[&f.full_name])
         } else {
             (false, 0)
@@ -2321,6 +2321,12 @@ impl Parser<'_> {
             }
             return;
         }
+        // CDT parses `= default` and `= delete` as function definitions.
+        let defined = definition
+            || self.cpp
+                && (header.parameters_end + 1..body_start).any(|i| {
+                    self.text(i) == "=" && matches!(self.text(i + 1), "default" | "delete")
+                });
         let mut direct_parameters = header.parameters_end + 1;
         while self.cpp && matches!(self.text(direct_parameters), "const" | "volatile") {
             direct_parameters += 1;
@@ -2408,7 +2414,7 @@ impl Parser<'_> {
                         .contains(prefix)
                         .then(|| prefix.to_string())
                 });
-            let qualified_special_member = definition
+            let qualified_special_member = defined
                 && header
                     .name
                     .rsplit_once("::")
@@ -2449,7 +2455,7 @@ impl Parser<'_> {
             return_type.clone()
         };
         let return_type = if return_type.is_empty() {
-            if !definition
+            if !defined
                 && self.cpp
                 && (return_start..header.name_start).any(|i| self.text(i) == "virtual")
             {
@@ -2470,7 +2476,7 @@ impl Parser<'_> {
                 self.prototype_return_display(return_start, base_end, base_end)
                     .unwrap_or_else(|| "ANY".into())
             }
-        } else if definition {
+        } else if defined {
             // returnTypeForIASTFunctionDefinition does not clean its type. A
             // simple specifier keeps CDT's return type string, an elaborated
             // one its signature, and a named one only its simple name: the
@@ -2608,10 +2614,7 @@ impl Parser<'_> {
             && self.cpp
             && (header.name_start..header.parameters_start).any(|i| self.text(i) == "operator")
         {
-            // CDT parses `= default` and `= delete` as function definitions.
-            let defaulted = (header.parameters_end + 1..body_start)
-                .any(|i| self.text(i) == "=" && matches!(self.text(i + 1), "default" | "delete"));
-            if definition || defaulted {
+            if defined {
                 operator.to_string()
             } else {
                 format!("operator {operator}")
@@ -2646,7 +2649,7 @@ impl Parser<'_> {
         if extern_c {
             self.extern_c_names.insert(qualified_name.clone());
         }
-        let mut implicit_this = (self.cpp && definition)
+        let mut implicit_this = (self.cpp && defined)
             .then(|| {
                 qualified_name
                     .rsplit_once("::")
@@ -2874,7 +2877,7 @@ impl Parser<'_> {
         // Leading identifiers that CDT skipped are a separate problem node.
         let span_start = if recovered_return_type {
             return_start
-        } else if self.cpp && definition && self.text(start) == "template" {
+        } else if self.cpp && defined && self.text(start) == "template" {
             // CDT wraps the definition in template declarations. Joern
             // builds the method from the enclosed definition.
             self.template_definition_start(start, header.name_start)
@@ -2883,7 +2886,7 @@ impl Parser<'_> {
             start
         };
         let mut span = self.span(span_start, end);
-        if !definition {
+        if !defined {
             // A declared method takes the position of its declarator, which
             // starts at the pointer operators or group before its name.
             let lower = header.shared.map_or(start, |(_, _, own)| own);
@@ -2921,6 +2924,7 @@ impl Parser<'_> {
             inherited_closures: Vec::new(),
             parameters,
             constructor_initializers,
+            defaulted: defined && !definition,
             body,
             span,
         });
@@ -3976,6 +3980,7 @@ impl Parser<'_> {
                         lambda: false,
                         is_static: false,
                         is_virtual: false,
+                        defaulted: false,
                         inherited_bindings: Vec::new(),
                         inherited_closures: Vec::new(),
                         parameters,
@@ -9259,6 +9264,7 @@ impl Parser<'_> {
             lambda: true,
             is_static: false,
             is_virtual: false,
+            defaulted: false,
             inherited_bindings,
             inherited_closures,
             parameters,
