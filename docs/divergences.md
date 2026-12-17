@@ -6,6 +6,29 @@ graphs it affects and how to restore the reference behavior. Add an entry, newes
 first, in the change that introduces a divergence. Fixes that restore parity
 belong in regression fixtures, not here.
 
+## C++ definitions without a Joern method keep their bodies
+
+**Recorded:** 2026-11-20, [PR #51](https://github.com/Noelo-Lab/rust-joern/pull/51).
+Earlier C++ parser changes already produce it.
+
+**Joern:** in some preprocessed C++ translation units that GCC accepts, Joern
+exports no method for a definition, so it has no CFG. No single construct
+explains this: Joern exports small controls with constructor initializer lists,
+lambdas, structured bindings and explicit specializations.
+
+**Rust Joern:** a definition that the parser recognizes keeps its method, body,
+CFG and DDG.
+
+**Why:** the source compiles, so its body is recoverable. Parity is measured on
+the functions for which Joern exports a body.
+
+**Affects:** which methods exist in preprocessed C++ sources, and their CPG,
+CFG, reaching definitions and DDG.
+
+**Reference behavior:** no option removes these methods. `compare_pyjoern.py`
+reports them as `extra` rows. Comparisons with original references count only
+functions for which Joern exports a body CFG.
+
 ## Casts of immediately invoked C++ lambdas keep the call
 
 **Recorded:** 2026-11-19, [PR #41](https://github.com/Noelo-Lab/rust-joern/pull/41).
