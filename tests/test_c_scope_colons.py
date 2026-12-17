@@ -44,6 +44,16 @@ class CScopeColonTests(unittest.TestCase):
                 for row in COMPARISON.compare(reference["functions"], actual):
                     self.assertEqual(row["status"], "match", row)
 
+    def test_missing_semicolon_before_a_closing_brace_is_accepted(self):
+        result = rust_joern.parse_code(
+            "void f(int n) { g(); ns::f(n) }",
+            filename="input.c",
+            strict=True,
+            preprocessed=True,
+        )
+        self.assertEqual(result.diagnostics, [])
+        self.assertEqual([f["name"] for f in result.raw["functions"]], ["f"])
+
 
 if __name__ == "__main__":
     unittest.main()

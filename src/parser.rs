@@ -6459,7 +6459,10 @@ impl Parser<'_> {
                 let end = self.statement_end(self.pos);
                 let span = self.span(self.pos, end);
                 self.pos = end;
-                self.finish_statement(start);
+                if !matches!(self.peek(), "}" | "%>") {
+                    // As for other C problems, a closing brace ends it.
+                    self.finish_statement(start);
+                }
                 StmtKind::Label {
                     name,
                     statement: Box::new(Stmt {
