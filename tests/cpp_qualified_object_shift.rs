@@ -45,3 +45,24 @@ fn qualified_declarations_remain_declarations() {
         .count();
     assert_eq!(locals, 3);
 }
+
+#[test]
+fn a_cast_to_a_qualified_type_stays_a_cast() {
+    let analysis = analyze(
+        "ns::T f(const char *p, ns::T q) {
+           ns::T v = p ? (ns::T)ns::make(p) : ns::other(q);
+           return (ns::T)v;
+         }",
+        "t.cpp",
+        &options(),
+    )
+    .unwrap();
+    let casts: Vec<_> = analysis.functions[0]
+        .cpg
+        .nodes
+        .iter()
+        .filter(|node| node.name.as_deref() == Some("<operator>.cast"))
+        .map(|node| node.code.as_str())
+        .collect();
+    assert_eq!(casts, ["(ns::T)ns::make(p)", "(ns::T)v"]);
+}

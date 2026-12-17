@@ -9764,6 +9764,8 @@ impl Parser<'_> {
         let known = self.type_word(first)
             || qualifier(first)
             || self.types.contains(first)
+            // `ns::T` names a type here whether or not `ns` is known.
+            || (self.cpp && self.text(start + 1) == "::")
             || matches!(
                 first,
                 "struct" | "union" | "enum" | "class" | "typeof" | "__typeof__" | "decltype"
