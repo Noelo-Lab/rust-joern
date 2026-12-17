@@ -112,6 +112,59 @@ fn nested_template_ids_and_global_scope_keep_callee_and_operands() {
 }
 
 #[test]
+fn immediate_lambda_call_remains_a_comparison_operand() {
+    for (lambda, input) in [
+        ("[n] { return n; }()", None),
+        ("[n](int x) { return n + x; }(n)", Some("n")),
+    ] {
+        let analysis = parse(&format!("int f(int n) {{ return n > {lambda}; }}"));
+        let f = function(&analysis);
+        let comparison = call(f, "<operator>.greaterThan");
+        let invoke = call(f, "<operator>()");
+        assert_eq!(argument_code(f, comparison, 2), lambda);
+        if let Some(input) = input {
+            assert_eq!(argument_code(f, invoke, 1), input);
+        }
+        assert!(path(f, invoke, comparison));
+        assert!(
+            analysis
+                .functions
+                .iter()
+                .any(|method| method.name.starts_with("<lambda>"))
+        );
+    }
+}
+
+#[test]
+fn enclosing_function_remains_bindable_after_lambda_recovery() {
+    let analysis = parse(
+        "int source() { return [] { return 1; }(); }
+         int f() { auto p = source; return p(); }",
+    );
+    assert!(
+        analysis
+            .functions
+            .iter()
+            .any(|method| method.name.starts_with("<lambda>"))
+    );
+    assert!(function(&analysis).cpg.nodes.iter().any(|node| {
+        node.kind == "METHOD_REF" && node.method_full_name.as_deref() == Some("source:int()")
+    }));
+}
+
+#[test]
+fn malformed_immediate_lambda_arguments_keep_problem_recovery() {
+    let analysis = parse("int f(int n) { return n > [n](int i) { return n + i; }(n+); }");
+    assert!(
+        function(&analysis)
+            .cpg
+            .nodes
+            .iter()
+            .all(|node| node.kind != "CALL")
+    );
+}
+
+#[test]
 fn explicitly_qualified_subscript_keeps_receiver_and_argument_effects() {
     let a = parse(
         "namespace demo { struct Box { int operator[](int); }; } demo::Box &receiver(); int tick(); int f() { return receiver().demo::Box::operator[](tick()); }",
@@ -173,6 +226,28 @@ fn comparisons_with_bound_identifiers_are_not_template_calls() {
     let f = function(&a);
     call(f, "<operator>.lessThan");
     call(f, "<operator>.greaterThan");
+}
+
+#[test]
+fn template_id_temporaries_are_constructed_and_called() {
+    for (temporary, body) in [
+        ("less_equal<int>", "return std::less_equal<int>()(x, 1);"),
+        (
+            "less<std::pair<int,int>>",
+            "return std::less<std::pair<int,int>>()(x, 1);",
+        ),
+        (
+            "less_equal<int>",
+            "if (x && std::less_equal<int>()(x, 1)) return 1; return 0;",
+        ),
+    ] {
+        let a = parse(&format!("int f(int x) {{ {body} }}"));
+        let f = function(&a);
+        assert!(
+            path(f, call(f, temporary), call(f, "<operator>()")),
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -354,6 +429,219 @@ fn operator_template_names_do_not_hide_invalid_runtime_arguments() {
             );
         }
     }
+}
+
+#[test]
+fn placement_new_preserves_operands_in_all_expression_positions() {
+    let context = "namespace demo { struct Object { Object(int); }; } void *location(); int value(); void consume(demo::Object *);";
+    for body in [
+        "new (location()) demo::Object(value());",
+        "return new (location()) demo::Object(value());",
+        "consume(new (location()) demo::Object(value()));",
+        "object = new (location()) demo::Object(value());",
+    ] {
+        let analysis = parse(&format!(
+            "{context} demo::Object *f(demo::Object *object) {{ {body} }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        assert_eq!(argument_code(f, allocation, 1), "demo::Object");
+        assert_eq!(argument_code(f, allocation, 2), "location()");
+        assert_eq!(argument_code(f, allocation, 3), "value()");
+        assert!(path(f, call(f, "location"), call(f, "value")));
+        assert!(path(f, call(f, "value"), allocation));
+        if body.starts_with("return") {
+            let returned = f.cpg.nodes.iter().find(|n| n.kind == "RETURN").unwrap();
+            assert!(path(f, allocation, returned.id));
+        }
+    }
+}
+
+#[test]
+fn placement_new_as_unbraced_body_keeps_the_control_statement() {
+    let context = "struct Item { Item(int); }; void after();";
+    for statement in [
+        "if (count) new (items + count) Item(count);",
+        "while (count--) new (items + count) Item(count);",
+        "for (int i = 0; i < count; i++) new (items + i) Item(i);",
+    ] {
+        let analysis = parse(&format!(
+            "{context} void f(Item *items, int count) {{ {statement} after(); }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        let after = call(f, "after");
+        assert!(f.cpg.nodes.iter().any(|n| n.kind == "CONTROL_STRUCTURE"));
+        assert!(path(f, allocation, after), "{statement}");
+        assert!(
+            !f.cpg
+                .nodes
+                .iter()
+                .any(|n| n.code == "Item(count)" || n.code == "Item(i)")
+        );
+    }
+}
+
+#[test]
+fn global_scope_and_dependent_types_do_not_end_a_placement_new() {
+    let context = "template<class T> struct Traits { typedef T type; struct Node { Node(int); }; }; struct Item { Item(int); }; void after();";
+    for (statement, code) in [
+        ("::new (p) Item(n);", "::new (p) Item(n)"),
+        (
+            "if (n) ::new (static_cast<void *>(p)) Item(n);",
+            "::new (static_cast<void *>(p)) Item(n)",
+        ),
+        ("p = ::new (p) Item(n);", "::new (p) Item(n)"),
+        (
+            "new (p) typename Traits<T>::type(n);",
+            "new (p) typename Traits<T>::type(n)",
+        ),
+        ("new (p) Traits<T>::Node(n);", "new (p) Traits<T>::Node(n)"),
+    ] {
+        let analysis = parse(&format!(
+            "{context} template<class T> void f(Item *p, int n) {{ {statement} after(); }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        assert_eq!(f.cpg.nodes[allocation as usize].code, code);
+        assert!(path(f, allocation, call(f, "after")), "{statement}");
+    }
+    let analysis = parse("struct Item {}; void f(Item *p) { ::delete p; }");
+    call(function(&analysis), "<operator>.delete");
+}
+
+#[test]
+fn member_comparison_does_not_consume_the_following_operator_definition() {
+    let a = parse(
+        "struct Node { const int *value; bool operator<(const Node&) const; bool operator>(const Node&) const; };\n\
+         bool Node::operator<(const Node& other) const { return (value < other.value); }\n\
+         bool Node::operator>(const Node& other) const { return (value > other.value); }",
+    );
+    for (line, op, code) in [
+        (2, "<operator>.lessThan", "return (value < other.value);"),
+        (3, "<operator>.greaterThan", "return (value > other.value);"),
+    ] {
+        let method = a.functions.iter().find(|f| f.start_line == line).unwrap();
+        let comparison = call(method, op);
+        let returned = method
+            .cpg
+            .nodes
+            .iter()
+            .find(|node| node.kind == "RETURN" && node.code == code)
+            .unwrap();
+        assert!(path(method, comparison, returned.id));
+    }
+}
+
+#[test]
+fn template_call_keeps_comparisons_and_nested_closers_inside_the_name() {
+    let a = parse(
+        "namespace demo { template<bool B> struct Flag {}; template<class T> int get(int); }\n\
+         int f() { return demo::get<demo::Flag<(2 > 1)>>(0); }",
+    );
+    let f = function(&a);
+    let template = f
+        .cpg
+        .nodes
+        .iter()
+        .find(|node| node.kind == "CALL" && node.code == "demo::get<demo::Flag<(2 > 1)>>(0)")
+        .unwrap();
+    let returned = f
+        .cpg
+        .nodes
+        .iter()
+        .find(|node| node.kind == "RETURN")
+        .unwrap();
+    assert!(path(f, template.id, returned.id));
+    assert!(!f.cpg.nodes.iter().any(|node| matches!(
+        node.name.as_deref(),
+        Some("<operator>.lessThan" | "<operator>.greaterThan" | "<operator>.arithmeticShiftRight")
+    )));
+}
+
+#[test]
+fn single_angle_before_a_shift_remains_a_comparison() {
+    let a = parse(
+        "struct Node { int value; }; int f(Node n, int x, int y) { return n.value < x >> (y); }",
+    );
+    let f = function(&a);
+    let shifted = call(f, "<operator>.arithmeticShiftRight");
+    let compared = call(f, "<operator>.lessThan");
+    assert!(path(f, shifted, compared));
+}
+
+#[test]
+fn immediately_invoked_lambdas_are_braced_list_elements() {
+    let strict = |source: &str| {
+        analyze(
+            source,
+            "lambda.cpp",
+            &Options {
+                language: Some("cpp".into()),
+                strict: true,
+                preprocessed: true,
+                ..Options::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("{source}: {error}"))
+    };
+    let analysis = strict("int f(int i) { int a[] = {[&] { return i; }(), 2}; return a[0]; }");
+    assert!(
+        function(&analysis)
+            .cpg
+            .nodes
+            .iter()
+            .any(|node| node.kind == "CALL" && node.code == "[&] { return i; }()")
+    );
+    strict("int f(int i) { return {[&] { return i; }()}; }");
+}
+
+#[test]
+fn pointer_type_argument_before_comma_keeps_qualified_call_and_return() {
+    let analysis = parse(
+        "template<class T, class U> struct Box { static int get(T); };
+        template<class T> T* tick(T*);
+        template<class T, class U> int f(T* value) {
+            return Box<const T*, U>::get(tick(value));
+        }",
+    );
+    let f = function(&analysis);
+    let get = call(f, "get");
+    assert_eq!(argument_code(f, get, 1), "tick(value)");
+    assert!(path(f, call(f, "tick"), get));
+    assert!(f.cpg.nodes.iter().any(|n| n.kind == "RETURN"));
+}
+
+#[test]
+fn missing_operand_in_qualified_call_argument_stays_a_problem() {
+    let analysis = parse(
+        "template<class T, class U> struct Box { static int get(int, int); };
+        int f(int value) {
+            return Box<const int*, int>::get(value *, 2);
+        }",
+    );
+    let f = function(&analysis);
+    assert!(f.cpg.nodes.iter().all(|n| n.kind != "RETURN"));
+    assert!(f.cpg.nodes.iter().all(|n| n.name.as_deref() != Some("get")));
+}
+
+#[test]
+fn template_member_types_keep_functions_and_parameter_names() {
+    let analysis = parse(
+        "template<class T> struct Box { typedef T *cursor; }; struct S { void touch(Box<int>::cursor at); int f(Box<int>::cursor at, int n); }; Box<int>::cursor last(int n); Box<int>::cursor first(int n) { return 0; } int S::f(Box<int>::cursor at, int n) { if (n) { touch(at); } return n; }",
+    );
+    for name in ["last", "first", "f"] {
+        assert!(analysis.functions.iter().any(|f| f.name == name), "{name}");
+    }
+    let f = function(&analysis);
+    let parameter = f
+        .cpg
+        .nodes
+        .iter()
+        .find(|n| n.kind == "METHOD_PARAMETER_IN" && n.code.starts_with("Box"))
+        .unwrap();
+    assert_eq!(parameter.name.as_deref(), Some("at"));
+    assert_eq!(argument_code(f, call(f, "touch"), 1), "at");
 }
 
 // Without headers CDT binds neither `std::vector` nor `std::string` and reads
