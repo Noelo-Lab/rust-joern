@@ -327,6 +327,23 @@ pub(crate) fn lex_preprocessed_with_macros_for_language(
                         }
                     }
                     kind = TokenKind::Identifier;
+                    if active && &source[start..at] == "__pragma" {
+                        if let Some(end) = msvc_pragma_end(bytes, at) {
+                            at = end;
+                            ignored = true;
+                        } else {
+                            diagnostics.push(ParseDiagnostic {
+                                message: "malformed MSVC __pragma".into(),
+                                span: Span {
+                                    start,
+                                    end: at,
+                                    line: start_line,
+                                    column: start_column,
+                                    end_line: start_line,
+                                },
+                            });
+                        }
+                    }
                 } else if bytes[at].is_ascii_digit()
                     || (bytes[at] == b'.' && bytes.get(at + 1).is_some_and(u8::is_ascii_digit))
                 {
@@ -957,6 +974,36 @@ fn retained_macro_invocation(
 
 fn next_nontrivia_byte(bytes: &[u8], at: usize) -> Option<u8> {
     bytes.get(skip_trivia(bytes, at)).copied()
+}
+
+/// End of an inline `__pragma(...)`. Like a `#pragma` line, no directive it
+/// can name adds runtime syntax. A brace or runaway nesting means that its
+/// list is unterminated.
+fn msvc_pragma_end(bytes: &[u8], after_name: usize) -> Option<usize> {
+    let mut at = skip_trivia(bytes, after_name);
+    if bytes.get(at) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    loop {
+        match *bytes.get(at)? {
+            b'(' if depth < 64 => depth += 1,
+            b')' if depth == 1 => return Some(at + 1),
+            b')' => depth -= 1,
+            b'(' | b'{' | b'}' => return None,
+            b'"' => {
+                at += 1;
+                while *bytes.get(at)? != b'"' {
+                    if bytes[at] == b'\n' {
+                        return None;
+                    }
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+            }
+            _ => (),
+        }
+        at = skip_trivia(bytes, at + 1);
+    }
 }
 
 fn skip_trivia(bytes: &[u8], mut at: usize) -> usize {
