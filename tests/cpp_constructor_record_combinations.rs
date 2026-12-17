@@ -108,6 +108,7 @@ fn braced_initializers_never_replace_the_constructor_body() {
     for source in [
         "struct A { int x; A(); }; A::A() : x{} { body(); }",
         "struct A : B1<int> { int x; A(); }; A::A() : B1<int>{}, x{1} { body(); }",
+        "struct A : B1<int, (3 > 2)> { A() : B1<int, (3 > 2)>{1} { body(); } };",
         "struct A : n::B2 { A() : ::n::B2{mk()} { body(); } };",
         "template <class... T> struct A : T... { A(int v) : T{v}... { body(); } };",
         "N::A::A() : x{} { body(); }",

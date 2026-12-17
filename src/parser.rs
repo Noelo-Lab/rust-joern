@@ -2275,7 +2275,7 @@ impl Parser<'_> {
             }
             at += 1;
             if self.text(at) == "<" {
-                at = self.angle_close(at, limit)? + 1;
+                at = self.record_specialization_close(at, limit)? + 1;
             }
             if self.text(at) != "::" {
                 return (at < limit && matches!(self.text(at), "(" | "{")).then_some(at);
