@@ -6,6 +6,46 @@ graphs it affects and how to restore the reference behavior. Add an entry, newes
 first, in the change that introduces a divergence. Fixes that restore parity
 belong in regression fixtures, not here.
 
+## Placement new operand evaluation
+
+**Recorded:** 2026-11-12, standalone placement-new parser change.
+
+**Joern:** 4.0.150 exports both operands in a scalar placement-new expression
+and visits the constructor initializer before the placement operand in its CFG.
+
+**Rust Joern:** the placement list in `new (args) T` is retained within the
+existing `<operator>.new` graph expression. The graph visits placement
+operands before constructor initializer operands. The type argument remains
+structural. The parser does not resolve allocation overloads or model hidden
+constructor or exception-cleanup calls.
+
+**Why:** the C++ new-expression evaluates placement operands before
+initializer operands. Windows ARM64 Clang IR for the control evaluates
+`location()` before `value()`; the original Joern CFG reverses those two calls.
+
+**Affects:** CPG arguments and CFG order for this form, and their dependent DDG.
+The independent parenthesized allocated type-id form retains its previous
+handling.
+
+**Reference behavior:** no option changes the argument order of the retained
+placement-new expression. DecBench's backend pin remains unchanged.
+
+## MSVC inline pragmas
+
+**Recorded:** 2026-11-11, [PR #27](https://github.com/Noelo-Lab/rust-joern/pull/27).
+
+Joern 4.0.150 exports only the final `return 5;` in the CFG of a
+Windows-target compiler control where an inline `__pragma(warning(...))`
+precedes `if (x) return 3;`. Clang retains the conditional and both returns.
+
+Rust Joern treats every balanced `__pragma(...)` as preprocessing trivia, like
+a `#pragma` line, preserving original source positions. This keeps directives
+out of the executable CPG and preserves the adjacent CFG and data flow. The
+parser models the surrounding syntax and does not evaluate compiler warning
+policy or record packing. An unterminated form produces a diagnostic.
+
+There is no option to restore Joern's dropped branch.
+
 ## Invalid explicit-destructor call diagnostics
 
 **Recorded:** 2026-10-28, follow-up to PR #3; no DecBench pin update.
@@ -277,6 +317,29 @@ request it. DecBench and its shim use the default, so `compare_decbench.py`
 reports these loops as differences, and DecBench's GED cache needs a new
 `cache_version`.
 
+## Literal `if constexpr` conditions select one CFG branch
+
+**Introduced:** 2026-11-11, [PR #26](https://github.com/Noelo-Lab/rust-joern/pull/26).
+
+**Joern:** 4.0.150 emits both successors for the literal `if constexpr` cases
+in the comparison fixture.
+
+**Rust Joern:** a boolean or recognized integer literal selects the executed
+branch. The condition and discarded statements retain their AST nodes. Every
+other condition, such as `std::is_same_v<T, U>` or `sizeof(T) == 8`, keeps both
+branches as in Joern, without a diagnostic: it needs name lookup, constant
+evaluation or template instantiation, and strict parsing must still accept the
+file.
+
+**Why:** C++17 discards the unselected substatement at compile time. See the
+[C++ draft's if statement](https://eel.is/c++draft/stmt.if).
+
+**Affects:** raw and normalized CFGs and their data-flow projections. Ordinary
+`if` statements keep their existing CFGs.
+
+**Reference behavior:** use `joern_cpp_control_flow` or
+`--joern-cpp-control-flow` to retain both branches and Joern's CFG.
+
 ## Original exporter stack overflows are not reproduced
 
 **Recorded:** 2026-10-09 CFG parity evaluation.
@@ -304,3 +367,9 @@ remain unchanged and still diagnose unsupported initializer syntax. This has
 not changed the DecBench parser pin or metrics. See
 [the profile contract](cpp-constructor-initializers.md) for the admitted subset,
 normal-completion-only scope and checkpointed corpus qualification driver.
+
+On 2026-11-11, the follow-up to [PR #5](https://github.com/Noelo-Lab/rust-joern/pull/5)
+extends that profile to a direct copy from a matching plain-pointer parameter
+in an inline constructor. The original declaration tokens supply the pointee
+type and qualifiers. The CFG places the field write in declaration order.
+Use the default option to reproduce the original initializer behavior.

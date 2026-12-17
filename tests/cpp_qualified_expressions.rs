@@ -408,3 +408,142 @@ fn operator_template_names_do_not_hide_invalid_runtime_arguments() {
         }
     }
 }
+
+#[test]
+fn placement_new_preserves_operands_in_all_expression_positions() {
+    let context = "namespace demo { struct Object { Object(int); }; } void *location(); int value(); void consume(demo::Object *);";
+    for body in [
+        "new (location()) demo::Object(value());",
+        "return new (location()) demo::Object(value());",
+        "consume(new (location()) demo::Object(value()));",
+        "object = new (location()) demo::Object(value());",
+    ] {
+        let analysis = parse(&format!(
+            "{context} demo::Object *f(demo::Object *object) {{ {body} }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        assert_eq!(argument_code(f, allocation, 1), "demo::Object");
+        assert_eq!(argument_code(f, allocation, 2), "location()");
+        assert_eq!(argument_code(f, allocation, 3), "value()");
+        assert!(path(f, call(f, "location"), call(f, "value")));
+        assert!(path(f, call(f, "value"), allocation));
+        if body.starts_with("return") {
+            let returned = f.cpg.nodes.iter().find(|n| n.kind == "RETURN").unwrap();
+            assert!(path(f, allocation, returned.id));
+        }
+    }
+}
+
+#[test]
+fn placement_new_as_unbraced_body_keeps_the_control_statement() {
+    let context = "struct Item { Item(int); }; void after();";
+    for statement in [
+        "if (count) new (items + count) Item(count);",
+        "while (count--) new (items + count) Item(count);",
+        "for (int i = 0; i < count; i++) new (items + i) Item(i);",
+    ] {
+        let analysis = parse(&format!(
+            "{context} void f(Item *items, int count) {{ {statement} after(); }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        let after = call(f, "after");
+        assert!(f.cpg.nodes.iter().any(|n| n.kind == "CONTROL_STRUCTURE"));
+        assert!(path(f, allocation, after), "{statement}");
+        assert!(
+            !f.cpg
+                .nodes
+                .iter()
+                .any(|n| n.code == "Item(count)" || n.code == "Item(i)")
+        );
+    }
+}
+
+#[test]
+fn global_scope_and_dependent_types_do_not_end_a_placement_new() {
+    let context = "template<class T> struct Traits { typedef T type; struct Node { Node(int); }; }; struct Item { Item(int); }; void after();";
+    for (statement, code) in [
+        ("::new (p) Item(n);", "::new (p) Item(n)"),
+        (
+            "if (n) ::new (static_cast<void *>(p)) Item(n);",
+            "::new (static_cast<void *>(p)) Item(n)",
+        ),
+        ("p = ::new (p) Item(n);", "::new (p) Item(n)"),
+        (
+            "new (p) typename Traits<T>::type(n);",
+            "new (p) typename Traits<T>::type(n)",
+        ),
+        ("new (p) Traits<T>::Node(n);", "new (p) Traits<T>::Node(n)"),
+    ] {
+        let analysis = parse(&format!(
+            "{context} template<class T> void f(Item *p, int n) {{ {statement} after(); }}"
+        ));
+        let f = function(&analysis);
+        let allocation = call(f, "<operator>.new");
+        assert_eq!(f.cpg.nodes[allocation as usize].code, code);
+        assert!(path(f, allocation, call(f, "after")), "{statement}");
+    }
+    let analysis = parse("struct Item {}; void f(Item *p) { ::delete p; }");
+    call(function(&analysis), "<operator>.delete");
+}
+
+#[test]
+fn member_comparison_does_not_consume_the_following_operator_definition() {
+    let a = parse(
+        "struct Node { const int *value; bool operator<(const Node&) const; bool operator>(const Node&) const; };\n\
+         bool Node::operator<(const Node& other) const { return (value < other.value); }\n\
+         bool Node::operator>(const Node& other) const { return (value > other.value); }",
+    );
+    for (line, op, code) in [
+        (2, "<operator>.lessThan", "return (value < other.value);"),
+        (3, "<operator>.greaterThan", "return (value > other.value);"),
+    ] {
+        let method = a.functions.iter().find(|f| f.start_line == line).unwrap();
+        let comparison = call(method, op);
+        let returned = method
+            .cpg
+            .nodes
+            .iter()
+            .find(|node| node.kind == "RETURN" && node.code == code)
+            .unwrap();
+        assert!(path(method, comparison, returned.id));
+    }
+}
+
+#[test]
+fn template_call_keeps_comparisons_and_nested_closers_inside_the_name() {
+    let a = parse(
+        "namespace demo { template<bool B> struct Flag {}; template<class T> int get(int); }\n\
+         int f() { return demo::get<demo::Flag<(2 > 1)>>(0); }",
+    );
+    let f = function(&a);
+    let template = f
+        .cpg
+        .nodes
+        .iter()
+        .find(|node| node.kind == "CALL" && node.code == "demo::get<demo::Flag<(2 > 1)>>(0)")
+        .unwrap();
+    let returned = f
+        .cpg
+        .nodes
+        .iter()
+        .find(|node| node.kind == "RETURN")
+        .unwrap();
+    assert!(path(f, template.id, returned.id));
+    assert!(!f.cpg.nodes.iter().any(|node| matches!(
+        node.name.as_deref(),
+        Some("<operator>.lessThan" | "<operator>.greaterThan" | "<operator>.arithmeticShiftRight")
+    )));
+}
+
+#[test]
+fn single_angle_before_a_shift_remains_a_comparison() {
+    let a = parse(
+        "struct Node { int value; }; int f(Node n, int x, int y) { return n.value < x >> (y); }",
+    );
+    let f = function(&a);
+    let shifted = call(f, "<operator>.arithmeticShiftRight");
+    let compared = call(f, "<operator>.lessThan");
+    assert!(path(f, shifted, compared));
+}
