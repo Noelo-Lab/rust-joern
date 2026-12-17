@@ -53,8 +53,33 @@ __pragma(warning(push)) int f(int x) {
 }
 
 #[test]
-fn unsupported_or_unbalanced_pragmas_remain_diagnostics() {
-    for directive in ["__pragma(omp parallel)", "__pragma(warning(push)"] {
+fn every_balanced_pragma_is_trivia() {
+    for directive in [
+        "__pragma(omp parallel for)",
+        r#"__pragma(comment(lib, "a)\".lib"))"#,
+        r#"__pragma(optimize("", off))"#,
+        "__pragma(loop(ivdep))",
+        "__pragma(once)",
+    ] {
+        let source =
+            format!("{directive} int f(int x) {{ {directive} if (x) return 3; return 5; }}");
+        for language in ["c", "cpp"] {
+            let options = Options {
+                language: Some(language.into()),
+                preprocessed: true,
+                strict: true,
+                ..Options::default()
+            };
+            let analysis = analyze(&source, "pragma.cpp", &options).unwrap();
+            assert_eq!(analysis.functions.len(), 1, "{directive}");
+            assert_eq!(analysis.functions[0].cfg.nodes.len(), 3, "{directive}");
+        }
+    }
+}
+
+#[test]
+fn unterminated_pragmas_remain_diagnostics() {
+    for directive in ["__pragma", "__pragma(warning(push)"] {
         let source = format!("{directive}\nint f() {{ return 3; }}");
         let options = Options {
             language: Some("cpp".into()),
@@ -65,7 +90,7 @@ fn unsupported_or_unbalanced_pragmas_remain_diagnostics() {
         assert!(analysis.diagnostics.iter().any(|diagnostic| {
             diagnostic.line == 1
                 && diagnostic.column == 1
-                && diagnostic.message == "unsupported or malformed MSVC __pragma"
+                && diagnostic.message == "malformed MSVC __pragma"
         }));
         assert!(
             analyze(

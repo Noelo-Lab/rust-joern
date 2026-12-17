@@ -333,7 +333,7 @@ pub(crate) fn lex_preprocessed_with_macros_for_language(
                             ignored = true;
                         } else {
                             diagnostics.push(ParseDiagnostic {
-                                message: "unsupported or malformed MSVC __pragma".into(),
+                                message: "malformed MSVC __pragma".into(),
                                 span: Span {
                                     start,
                                     end: at,
@@ -976,38 +976,34 @@ fn next_nontrivia_byte(bytes: &[u8], at: usize) -> Option<u8> {
     bytes.get(skip_trivia(bytes, at)).copied()
 }
 
-/// The inline forms of the warning and pack directives handled as trivia.
-/// Accept their unquoted arguments without scanning past a malformed directive.
+/// End of an inline `__pragma(...)`. Like a `#pragma` line, no directive it
+/// can name adds runtime syntax. A brace or runaway nesting means that its
+/// list is unterminated.
 fn msvc_pragma_end(bytes: &[u8], after_name: usize) -> Option<usize> {
-    let open = skip_trivia(bytes, after_name);
-    if bytes.get(open) != Some(&b'(') {
+    let mut at = skip_trivia(bytes, after_name);
+    if bytes.get(at) != Some(&b'(') {
         return None;
     }
-    let start = skip_trivia(bytes, open + 1);
-    let end = start
-        + bytes[start..]
-            .iter()
-            .take_while(|&&b| identifier_byte(b))
-            .count();
-    if !matches!(&bytes[start..end], b"warning" | b"pack") {
-        return None;
-    }
-    let arguments = skip_trivia(bytes, end);
-    if bytes.get(arguments) != Some(&b'(') {
-        return None;
-    }
-    let mut at = skip_trivia(bytes, arguments + 1);
-    while let Some(&byte) = bytes.get(at) {
-        if byte == b')' {
-            let close = skip_trivia(bytes, at + 1);
-            return (bytes.get(close) == Some(&b')')).then_some(close + 1);
-        }
-        if !identifier_byte(byte) && !matches!(byte, b',' | b':' | b';') {
-            return None;
+    let mut depth = 0usize;
+    loop {
+        match *bytes.get(at)? {
+            b'(' if depth < 64 => depth += 1,
+            b')' if depth == 1 => return Some(at + 1),
+            b')' => depth -= 1,
+            b'(' | b'{' | b'}' => return None,
+            b'"' => {
+                at += 1;
+                while *bytes.get(at)? != b'"' {
+                    if bytes[at] == b'\n' {
+                        return None;
+                    }
+                    at += 1 + usize::from(bytes[at] == b'\\');
+                }
+            }
+            _ => (),
         }
         at = skip_trivia(bytes, at + 1);
     }
-    None
 }
 
 fn skip_trivia(bytes: &[u8], mut at: usize) -> usize {
