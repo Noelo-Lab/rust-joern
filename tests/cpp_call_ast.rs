@@ -261,3 +261,108 @@ fn unsupported_known_owner_lookup_is_not_a_proven_problem_binding() {
         assert!(f.cpg.nodes[id as usize].method_full_name.is_none());
     }
 }
+
+#[test]
+fn member_body_sees_fields_declared_later_in_the_class() {
+    // A member body is a complete-class context, so `g(n);` is a call even
+    // when both `g` and the field `n` are declared after it.
+    let analysis = parse(
+        "struct S { void f() { if (k) { g(n); h(); } } void g(int); void h(); int n; int k; };",
+    );
+    let f = method(&analysis, "f");
+    assert!(f.cpg.nodes.iter().all(|n| n.kind != "LOCAL"));
+    let argument = edge(f, call(f, "g"), "ARGUMENT", Some("1")).unwrap();
+    let node = f.cpg.nodes.iter().find(|n| n.id == argument).unwrap();
+    assert_eq!(node.code, "this->n");
+}
+
+#[test]
+fn temporary_member_access_is_a_call_not_a_grouped_declaration() {
+    let local = |f: &FunctionGraph| {
+        f.cpg
+            .nodes
+            .iter()
+            .any(|n| n.kind == "LOCAL" && n.name.as_deref() == Some("x"))
+    };
+    for source in [
+        "struct T { explicit T(int); void get(int*) const; }; void f(int x, int y) { T(x).get(&y); }",
+        "struct T { explicit T(int); T* operator->(); int get(); }; void f(int x) { T(x)->get(); }",
+    ] {
+        let analysis = parse(source);
+        let f = method(&analysis, "f");
+        call(f, "get");
+        assert!(!local(f), "{source}");
+    }
+    // A grouped declarator without member access still declares its name.
+    let analysis = parse("struct T { T(); }; void f() { T (x); }");
+    assert!(local(method(&analysis, "f")));
+}
+
+// CDT reads a direct initializer when an argument cannot be a parameter
+// declaration; Joern lowers it to a call on the declared object.
+#[test]
+fn direct_initializer_expression_is_not_a_local_prototype() {
+    for (argument, operator) in [
+        ("c ? p : q", Some("<operator>.conditional")),
+        ("(p == q) ? p : nullptr", Some("<operator>.conditional")),
+        ("make()", Some("make")),
+        ("p->next", Some("<operator>.indirectFieldAccess")),
+        ("7", None),
+    ] {
+        let source = format!(
+            "struct M {{ M* next; }}; struct S {{ S(M*); S(int); }}; M* make();
+            void f(M* p, M* q, bool c) {{ S s({argument}); }}"
+        );
+        let analysis = parse(&source);
+        assert!(
+            analysis.functions.iter().all(|f| f.name != "s"),
+            "{argument}"
+        );
+        let f = method(&analysis, "f");
+        let id = call(f, "<operator>.assignment");
+        assert_eq!(f.cpg.nodes[id as usize].code, format!("s({argument})"));
+        if let Some(operator) = operator {
+            let argument = edge(f, id, "ARGUMENT", Some("2")).unwrap();
+            assert_eq!(
+                f.cpg.nodes[argument as usize].name.as_deref(),
+                Some(operator)
+            );
+        }
+    }
+    let analysis = parse("struct M; struct S; void f() { S s(M* p); }");
+    assert!(analysis.functions.iter().any(|f| f.fullname == "s:S(M*)"));
+}
+
+#[test]
+fn parameter_declarations_with_operators_stay_local_prototypes() {
+    for (prototype, name) in [
+        ("int g(int x = 1 + 2);", "g"),
+        ("S s(T&& x);", "s"),
+        ("void h(const S&& x);", "h"),
+        ("void reg(Status (*cb)(int));", "reg"),
+        ("void arr(Status (&a)[3]);", "arr"),
+        ("S s(n, long long);", "s"),
+        ("S s(n, const T &);", "s"),
+    ] {
+        let analysis = parse(&format!(
+            "struct S; struct T; void f(int n) {{ {prototype} }}"
+        ));
+        assert!(
+            analysis.functions.iter().any(|f| f.name == name),
+            "{prototype}"
+        );
+    }
+}
+
+#[test]
+fn reference_declarators_take_direct_initializers() {
+    // A false local prototype would also turn the later use into a METHOD_REF.
+    let analysis = parse(
+        "struct R { int get() const; }; const R &find(int); int use(int);
+         int f(int n) { const R &r( find(n) ); int v = r.get(); return use(v); }",
+    );
+    assert!(analysis.functions.iter().all(|f| f.name != "r"));
+    let f = method(&analysis, "f");
+    assert!(f.cpg.nodes.iter().all(|n| n.kind != "METHOD_REF"));
+    call(f, "find");
+}
