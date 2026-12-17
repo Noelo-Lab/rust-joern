@@ -212,6 +212,38 @@ fn explicit_specialization_with_nested_template_arguments_keeps_its_return() {
 }
 
 #[test]
+
+fn qualified_variable_template_subscript_keeps_the_index_evaluation() {
+    let analysis = parse(
+        "namespace demo { template<class T, int N> constexpr int values[] = {N, N + 1}; }
+         int tick(); int sink(int);
+         template<class T> int f() { return sink(demo::values<T, 0>[tick()]); }
+         int after() { return 1; }",
+    );
+    let f = function(&analysis);
+    let index = call(f, "<operator>.indirectIndexAccess");
+    let sink = call(f, "sink");
+    assert_eq!(argument_code(f, index, 1), "demo::values<T, 0>");
+    assert_eq!(argument_code(f, index, 2), "tick()");
+    assert_eq!(argument_code(f, sink, 1), "demo::values<T, 0>[tick()]");
+    assert!(path(f, call(f, "tick"), index));
+    assert!(path(f, index, sink));
+    assert_eq!(f.end_line, 3);
+    assert!(
+        analysis
+            .functions
+            .iter()
+            .any(|f| f.name == "after" && f.start_line == 4)
+    );
+    assert!(
+        analysis
+            .functions
+            .iter()
+            .all(|f| !f.name.starts_with("<lambda>"))
+    );
+}
+
+#[test]
 fn explicitly_qualified_subscript_keeps_receiver_and_argument_effects() {
     let a = parse(
         "namespace demo { struct Box { int operator[](int); }; } demo::Box &receiver(); int tick(); int f() { return receiver().demo::Box::operator[](tick()); }",
@@ -373,9 +405,11 @@ int after() { return 1; }"#;
         },
     )
     .unwrap();
-    // This case still has unsupported dependent array subscripting. The
-    // diagnostic must survive, and recovery must preserve the later method.
-    assert!(!analysis.diagnostics.is_empty());
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
     let run = analysis.functions.iter().find(|f| f.name == "run").unwrap();
     assert_eq!((run.start_line, run.end_line), (6, 15));
     let after = analysis
