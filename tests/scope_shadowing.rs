@@ -69,3 +69,30 @@ fn for_initializer_names_are_not_function_references() {
         );
     }
 }
+
+#[test]
+fn for_initializer_names_are_not_implicit_member_accesses() {
+    let source = "struct R { int total; int f(int v) {
+        for (int total = 0; total < v; ++total) { v -= this->total; }
+        return total; } };";
+    let analysis = analyze(
+        source,
+        "scope.cpp",
+        &Options {
+            language: Some("cpp".into()),
+            preprocessed: true,
+            strict: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let function = analysis.functions.iter().find(|f| f.name == "f").unwrap();
+    let accesses = function
+        .cpg
+        .nodes
+        .iter()
+        .filter(|n| n.name.as_deref() == Some("<operator>.indirectFieldAccess"))
+        .count();
+    // The explicit access in the body and the member returned after the loop.
+    assert_eq!(accesses, 2);
+}
