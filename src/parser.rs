@@ -9764,6 +9764,8 @@ impl Parser<'_> {
         let known = self.type_word(first)
             || qualifier(first)
             || self.types.contains(first)
+            // `ns::T` names a type here whether or not `ns` is known.
+            || (self.cpp && self.text(start + 1) == "::")
             || matches!(
                 first,
                 "struct" | "union" | "enum" | "class" | "typeof" | "__typeof__" | "decltype"
@@ -9894,6 +9896,11 @@ impl Parser<'_> {
                     "struct" | "class" | "union" | "enum" | "typeof" | "__typeof__" | "decltype"
                 )
             {
+                // In `ns::T x`, `ns` names a scope, not a type: as a type it
+                // would turn a later `ns::object << value;` into a declaration.
+                if self.cpp && self.text(i + 1) == "::" {
+                    break;
+                }
                 self.types.insert(self.text(i).to_string());
                 break;
             }
